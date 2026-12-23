@@ -264,6 +264,16 @@ uint8_t *load_asset_file(const char *rel_name, size_t max_len, size_t *out_len) 
     return NULL;
 }
 
+uint8_t *fpvos_load_ap_image(size_t *out_len, int *out_standalone) {
+    const char *stock = getenv("FPVOS_AP_STOCK");
+    if (stock && stock[0] && strcmp(stock, "0") != 0) {
+        if (out_standalone) *out_standalone = 0;
+        return load_asset_file("fpvos_ap_hook.bin", 24576u, out_len);
+    }
+    if (out_standalone) *out_standalone = 1;
+    return load_asset_file("fpvos_ap.bin", (size_t)TG_S2DSP_AP_STANDALONE_MAX, out_len);
+}
+
 int fpvos_dsp_image_load(void) {
     const char *on = getenv("FPVOS_DSP");
     if (on && strcmp(on, "0") == 0) return 0;

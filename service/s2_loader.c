@@ -405,7 +405,11 @@ static int reset_radio(int wait_ms) {
     ok &= write(fd, "1", 1) == 1;
     close(fd);
     char path[64];
-    for (int i = 0; i < wait_ms / 20 && usb_find(0x2ca3, 0x1020, path); i++) usleep(20000);
+    for (int i = 0; i < wait_ms / 20 &&
+         (usb_find(0x2ca3, 0x1020, path) || usb_find((int)TG_S2DSP_USB_VID, (int)TG_S2DSP_USB_PID, path));
+         i++) {
+        usleep(20000);
+    }
     return ok ? 0 : -1;
 }
 
@@ -422,7 +426,15 @@ int s2_radio_stock(int wait) {
 
 int s2_radio_load_volatile(const s2_load_plan *plan, const volatile int *stop) {
     if (!plan) return -1;
-    if (plan->ap_hook && plan->ap_hook_len > S2_HOOK_MAX) return s2_fail("AP hook exceeds 24 KiB budget");
+    if (plan->ap_standalone) {
+        if (!plan->ap_hook || plan->ap_hook_len < 256u ||
+            plan->ap_hook_len > (size_t)TG_S2DSP_AP_STANDALONE_MAX) {
+            return s2_fail("standalone AP image size invalid (%zu B, max %u B)",
+                           plan->ap_hook_len, (unsigned)TG_S2DSP_AP_STANDALONE_MAX);
+        }
+    } else if (plan->ap_hook && plan->ap_hook_len > S2_HOOK_MAX) {
+        return s2_fail("AP hook exceeds 24 KiB budget");
+    }
     if (set_agent(0, AGENT_MS) < 0) return -1;
     if (reset_radio(2000) < 0) return -1;
 
@@ -447,8 +459,10 @@ int s2_radio_load_volatile(const s2_load_plan *plan, const volatile int *stop) {
     if (r < 0) { s2_fail("no LK console prompt"); goto done; }
     r = -1;
 
-    /* Hold boot after ap.img so we can verify signatures and stage volatile payloads. */
-    if (lk_cmd(tty, out, sizeof out, "mb 0x%x 0x57", S2_LK_AFTER_AP) < 0) goto done;
+    /* Hold boot after stock ap.img only when flashing stock ap.img (standalone mode skips ap.img). */
+    if (!plan->ap_standalone) {
+        if (lk_cmd(tty, out, sizeof out, "mb 0x%x 0x57", S2_LK_AFTER_AP) < 0) goto done;
+    }
     for (size_t i = 0; i < sizeof k_stage_pre_dsp / sizeof *k_stage_pre_dsp; i++) {
         if ((stop && *stop) || fb_file(fd, k_stage_pre_dsp[i].part, k_stage_pre_dsp[i].file) < 0) goto done;
     }
@@ -515,19 +529,21 @@ int s2_radio_load_volatile(const s2_load_plan *plan, const volatile int *stop) {
         }
     }
 
-    /* Now stage l1c (which boots our patched DSP!), cp, and ap (held by S2_LK_AFTER_AP). */
-    for (size_t i = 0; i < sizeof k_stage_post_dsp / sizeof *k_stage_post_dsp; i++) {
+    /* Now stage l1c (which boots DSP) and cp; in legacy mode also stage stock ap (held by S2_LK_AFTER_AP). */
+    size_t post_n = sizeof k_stage_post_dsp / sizeof *k_stage_post_dsp;
+    if (plan->ap_standalone && post_n > 0u) post_n--; /* skip modem-sparrow-ap */
+    for (size_t i = 0; i < post_n; i++) {
         if ((stop && *stop) || fb_file(fd, k_stage_post_dsp[i].part, k_stage_post_dsp[i].file) < 0) goto done;
     }
 
     /* Firmware safety gate: verify expected fw 01.00.1600 words before touching AP/L1C RAM. */
     uint32_t w = 0;
-    int known = lk_read_word(tty, S2_START_SLOT, &w) == 0 && w == S2_START_WORD;
+    int known = plan->ap_standalone ? 1 : (lk_read_word(tty, S2_START_SLOT, &w) == 0 && w == S2_START_WORD);
     for (size_t i = 0; known && i < sizeof k_band_5g / sizeof *k_band_5g; i++) {
         known = lk_read_word(tty, k_band_5g[i].addr, &w) == 0 && w == k_band_5g[i].stock;
     }
     if (!known) {
-        s2_fail("firmware signature mismatch (0x%x=0x%08x); aborting volatile patch", S2_START_SLOT, w);
+        s2_fail("firmware signature mismatch (w=0x%08x); aborting volatile patch", w);
         goto done;
     }
 
@@ -655,12 +671,28 @@ int s2_radio_load_volatile(const s2_load_plan *plan, const volatile int *stop) {
 
     if (plan->ap_hook && plan->ap_hook_len > 0u) {
         size_t alen = (plan->ap_hook_len + 0xfffu) & ~(size_t)0xfffu;
-        if (fb_send(fd, NULL, plan->ap_hook, plan->ap_hook_len) < 0 ||
-            lk_cmd(tty, out, sizeof out, "mc 0x%x 0x%x 0x%x", S2_DOWNLOAD_BUF, S2_HOOK_AT, (unsigned)alen) < 0 ||
-            lk_write_word(tty, S2_START_SLOT, S2_HOOK_AT | 1u) < 0) {
-            goto done;
+        if (plan->ap_standalone) {
+            uint32_t ap_base = (uint32_t)TG_S2DSP_AP_STANDALONE_BASE;
+            uint32_t vec0 = rd_le32(plan->ap_hook + 0u), vec1 = rd_le32(plan->ap_hook + 4u);
+            uint32_t rb0 = 0u, rb1 = 0u;
+            if (fb_send(fd, NULL, plan->ap_hook, plan->ap_hook_len) < 0 ||
+                lk_cmd(tty, out, sizeof out, "mc 0x%x 0x%x 0x%x", S2_DOWNLOAD_BUF, ap_base, (unsigned)alen) < 0 ||
+                lk_read_word(tty, ap_base, &rb0) < 0 || rb0 != vec0 ||
+                lk_read_word(tty, ap_base + 4u, &rb1) < 0 || rb1 != vec1) {
+                s2_fail("standalone AP staging/verify failed at 0x%08x (got 0x%08x/0x%08x, want 0x%08x/0x%08x)",
+                        ap_base, rb0, rb1, vec0, vec1);
+                goto done;
+            }
+            fprintf(stderr, "s2_loader: staged standalone DWC3 AP at 0x%08x (%zu B, sp=0x%08x pc=0x%08x)\n",
+                    ap_base, plan->ap_hook_len, vec0, vec1);
+        } else {
+            if (fb_send(fd, NULL, plan->ap_hook, plan->ap_hook_len) < 0 ||
+                lk_cmd(tty, out, sizeof out, "mc 0x%x 0x%x 0x%x", S2_DOWNLOAD_BUF, S2_HOOK_AT, (unsigned)alen) < 0 ||
+                lk_write_word(tty, S2_START_SLOT, S2_HOOK_AT | 1u) < 0) {
+                goto done;
+            }
+            fprintf(stderr, "s2_loader: staged AP bridge hook at 0x%08x (%zu B)\n", S2_HOOK_AT, plan->ap_hook_len);
         }
-        fprintf(stderr, "s2_loader: staged AP bridge hook at 0x%08x (%zu B)\n", S2_HOOK_AT, plan->ap_hook_len);
     }
 
     if (plan->widen_5g_band) {
@@ -676,7 +708,8 @@ int s2_radio_load_volatile(const s2_load_plan *plan, const volatile int *stop) {
         lk_write_word(tty, 0x48040028u, 0x00000001u) < 0) {
         goto done;
     }
-    fprintf(stderr, "s2_loader: chaining AP at 0x400...\n");
+    fprintf(stderr, "s2_loader: chaining %s AP at 0x400...\n", plan->ap_standalone ? "standalone DWC3" : "stock");
+    tcflush(tty, TCIFLUSH);
     if (write(tty, "chain 0x400\r", 12) == 12) r = 0;
 
 done:
@@ -684,9 +717,18 @@ done:
     close(fd);
     if (r < 0) return -1;
 
-    int live = usb_wait(0x2ca3, 0x1020, 10000, stop);
-    if (live < 0) return s2_fail("Sparrow2 did not enumerate after volatile load");
+    int live = plan->ap_standalone
+             ? usb_wait((int)TG_S2DSP_USB_VID, (int)TG_S2DSP_USB_PID, 8000, stop)
+             : usb_wait(0x2ca3, 0x1020, 10000, stop);
+    if (live < 0) {
+        return s2_fail("Sparrow2 %s did not enumerate after volatile load",
+                       plan->ap_standalone ? "standalone DWC3 USB3 (1209:5332)" : "stock USB (2ca3:1020)");
+    }
     close(live);
+    if (plan->ap_standalone) {
+        fprintf(stderr, "s2_loader: standalone Sparrow2 DWC3 USB 3.0 (%04x:%04x) ready\n",
+                (unsigned)TG_S2DSP_USB_VID, (unsigned)TG_S2DSP_USB_PID);
+    }
     return 0;
 }
 
@@ -716,8 +758,22 @@ done:
 struct __attribute__((packed)) fpvs_req { uint32_t magic, cmd, a0, a1; };
 struct __attribute__((packed)) fpvs_rsp { uint32_t magic, cmd, status, len; };
 
-static int bridge_open_if10(int *out_ep_in, int *out_ep_out) {
+static int bridge_open(int *out_ep_in, int *out_ep_out, int *out_standalone) {
     char path[64];
+    /* Prefer standalone bare-metal DWC3 USB 3.0 AP (1209:5332, interface 0, EP 0x01/0x81). */
+    if (usb_find((int)TG_S2DSP_USB_VID, (int)TG_S2DSP_USB_PID, path)) {
+        int fd = open(path, O_RDWR | O_CLOEXEC);
+        if (fd < 0) return -1;
+        unsigned iface = 0u;
+        if (ioctl(fd, USBDEVFS_CLAIMINTERFACE, &iface) < 0) {
+            close(fd);
+            return -1;
+        }
+        *out_ep_in = (int)TG_S2DSP_USB_EP_IN;
+        *out_ep_out = (int)TG_S2DSP_USB_EP_OUT;
+        if (out_standalone) *out_standalone = 1;
+        return fd;
+    }
     if (!usb_find(0x2ca3, 0x1020, path)) return -1;
     int fd = open(path, O_RDWR | O_CLOEXEC);
     if (fd < 0) return -1;
@@ -739,7 +795,13 @@ static int bridge_open_if10(int *out_ep_in, int *out_ep_out) {
     }
     *out_ep_in = ep_in;
     *out_ep_out = ep_out;
+    if (out_standalone) *out_standalone = 0;
     return fd;
+}
+
+int s2_bridge_is_standalone(void) {
+    char path[64];
+    return usb_find((int)TG_S2DSP_USB_VID, (int)TG_S2DSP_USB_PID, path) ? 1 : 0;
 }
 
 static int bridge_xfer_ex(uint32_t cmd, uint32_t a0, uint32_t a1,
@@ -748,8 +810,8 @@ static int bridge_xfer_ex(uint32_t cmd, uint32_t a0, uint32_t a1,
                           uint32_t *out_status, int timeout_ms) {
     uint64_t deadline = mono_us() + (uint64_t)timeout_ms * 1000u;
     do {
-        int ep_in = 0, ep_out = 0;
-        int fd = bridge_open_if10(&ep_in, &ep_out);
+        int ep_in = 0, ep_out = 0, standalone = 0;
+        int fd = bridge_open(&ep_in, &ep_out, &standalone);
         if (fd >= 0) {
             struct fpvs_req req = { FPVS_MAGIC, cmd, a0, a1 };
             struct fpvs_rsp rsp;
@@ -1034,7 +1096,8 @@ int s2_bridge_stream_duplex(uint32_t ant_select, uint32_t n_frames,
                             s2_duplex_pull_cb pull, void *pull_ctx,
                             const volatile int *stop,
                             uint32_t *out_frames, int timeout_ms) {
-    if (!cb || !pull || n_frames == 0u || n_frames > S2_DUPLEX_MAX_FRAMES) return -1;
+    if (!cb || !pull || (n_frames != S2_DUPLEX_CONTINUOUS && (n_frames == 0u || n_frames > S2_DUPLEX_MAX_FRAMES)))
+        return -1;
     return stream_impl(FPVS_CMD_STREAM_DUPLEX, ant_select, n_frames, cb, ctx, pull, pull_ctx,
                        stop, out_frames, timeout_ms);
 }
@@ -1058,9 +1121,16 @@ static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
     uint8_t *slot_buf = malloc(S2_FIQ_SLOT_BYTES);
     if (!slot_buf) return -1;
 
-    int ep_in = 0, ep_out = 0;
-    int fd = bridge_open_if10(&ep_in, &ep_out);
+    int ep_in = 0, ep_out = 0, standalone = 0;
+    int fd = bridge_open(&ep_in, &ep_out, &standalone);
     if (fd < 0) {
+        free(slot_buf);
+        return -1;
+    }
+
+    const int continuous = (cmd == FPVS_CMD_STREAM_DUPLEX && n_frames == S2_DUPLEX_CONTINUOUS);
+    if (continuous && !standalone) {
+        close(fd);
         free(slot_buf);
         return -1;
     }
@@ -1075,9 +1145,9 @@ static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
             rn = usb_bulk(fd, ep_in, &rsp, (unsigned)sizeof rsp, timeout_ms);
             if (rn != 0) break;
         }
+        uint32_t want_len = continuous ? S2_DUPLEX_CONTINUOUS : (uint32_t)((uint64_t)n_frames * S2_FIQ_SLOT_BYTES);
         ok = (rn == (int)sizeof rsp && rsp.magic == FPVS_MAGIC &&
-              rsp.cmd == cmd && rsp.status == 0u &&
-              rsp.len == (uint32_t)((uint64_t)n_frames * S2_FIQ_SLOT_BYTES));
+              rsp.cmd == cmd && rsp.status == 0u && rsp.len == want_len);
     }
 
     size_t slot_fill = 0u;
@@ -1104,16 +1174,17 @@ static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
             inflight++;
         }
 
-        /* Duplex: host packets, a header URB and maybe a payload URB, one URB on its way at a time. With a short one right
-         * behind a long one the stock driver on the AP now and then gave out the long one with the short one's length: its
-         * first 16 bytes, and what came after was taken for the rest of it. */
+        /* Duplex OUT:
+         * - Standalone DWC3 AP (1209:5332): atomic single-URB [16 B hdr | payload] with
+         *   USBDEVFS_URB_ZERO_PACKET (immune to short-after-long length mix-up, no HB filler needed).
+         * - Legacy stock AP (2ca3:1020): 2-URB (header then payload), one URB in flight + HB filler. */
 #define DUPLEX_OUTQ 8
         struct usbdevfs_urb ourb[2 * DUPLEX_OUTQ];
         uint8_t *obuf = pull ? malloc((size_t)DUPLEX_OUTQ * (16u + S2_DUPLEX_MAX_CHUNK)) : NULL;
         int opend[DUPLEX_OUTQ];
         int out_inflight = 0;
-        int pay_q = -1;    /* OUT queue entry whose payload is still to be sent */
-        int filler_q = -1; /* OUT queue entry holding the trailing HB filler, if one is in flight */
+        int pay_q = -1;    /* legacy 2-URB: OUT queue entry whose payload is still to be sent */
+        int filler_q = -1; /* legacy 2-URB: OUT queue entry holding the trailing HB filler */
         memset(ourb, 0, sizeof ourb);
         memset(opend, 0, sizeof opend);
         if (pull && !obuf) ok = 0;
@@ -1123,11 +1194,9 @@ static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
         int aborted = 0;
         int draining = 0, end_sent = 0;
         uint64_t drain_until = 0;
-        while (ok && !aborted && got_frames < n_frames && inflight > 0) {
+        while (ok && !aborted && (continuous || got_frames < n_frames) && inflight > 0) {
             if (pull && !draining && mono_us() - last_in_us > 1500000u) { ok = 0; break; }
             if (stop && *stop) {
-                /* Clean early stop: let queued host packets reach the AP in-stream, then send
-                 * DUPLEX_OP_END so the AP leaves its stream loop, then flush what it already queued. */
                 if (!pull) { aborted = 1; break; }
                 if (!draining) { draining = 1; drain_until = mono_us() + 200000u; }
                 if (end_sent && out_inflight == 0) { aborted = 1; break; }
@@ -1148,57 +1217,54 @@ static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
                     end_sent = 1;
                 }
             }
-            /* Stop sending 4 frames before the end so the AP consumes every packet in-stream. */
-            if (ok && pay_q >= 0 && out_inflight == 0) {
-                struct usbdevfs_urb *d = &ourb[2 * pay_q + 1];
-                pay_q = -1;
-                if (ioctl(fd, USBDEVFS_SUBMITURB, d) < 0) { ok = 0; break; }
-                out_inflight++;
-            }
-            while (ok && pull && !draining && out_inflight == 0 && n_frames - got_frames > 4u) {
-                int q = -1;
-                for (int i = 0; i < DUPLEX_OUTQ; i++) if (opend[i] == 0) { q = i; break; }
-                if (q < 0) break;
-                s2_duplex_pkt pk;
-                memset(&pk, 0, sizeof pk);
-                if (pull(pull_ctx, &pk) != 1) break;
-                if (pk.len > S2_DUPLEX_MAX_CHUNK || (pk.len & 3u) != 0u) continue;
-                uint8_t *b = obuf + (size_t)q * (16u + S2_DUPLEX_MAX_CHUNK);
-                uint32_t hdr[4] = { FPVS_DUPLEX_MAGIC, pk.op, pk.a0, pk.a1 };
-                memcpy(b, hdr, sizeof hdr);
-                if (pk.len) memcpy(b + 16u, pk.data, pk.len);
-                struct usbdevfs_urb *h = &ourb[2 * q];
-                memset(h, 0, sizeof *h);
-                h->type = USBDEVFS_URB_TYPE_BULK;
-                h->endpoint = (unsigned char)ep_out;
-                h->buffer = b;
-                h->buffer_length = 16;
-                h->usercontext = h;
-                if (ioctl(fd, USBDEVFS_SUBMITURB, h) < 0) { ok = 0; break; }
-                opend[q]++;
-                out_inflight++;
-                if (pk.len) {
-                    struct usbdevfs_urb *d = &ourb[2 * q + 1];
-                    *d = *h;
-                    d->buffer = b + 16u;
-                    d->buffer_length = (int)pk.len;
-                    d->usercontext = d;
-                    d->status = 0;
-                    d->actual_length = 0;
-                    opend[q]++;
-                    pay_q = q; /* goes when the header is there */
-                }
-            }
-            /* Keep one HB queued behind the real packets: the AP stops its OUT poll at an HB, so it
-             * never issues a DEV_READ on an empty bulk-OUT (which stalls the stream for 10 ms). */
-            if (ok && pull && !draining && filler_q < 0 && out_inflight == 0 &&
-                n_frames - got_frames > 4u) {
-                for (int i = 0; i < DUPLEX_OUTQ; i++) if (opend[i] == 0) { filler_q = i; break; }
-                if (filler_q >= 0) {
-                    uint8_t *b = obuf + (size_t)filler_q * (16u + S2_DUPLEX_MAX_CHUNK);
-                    uint32_t hdr[4] = { FPVS_DUPLEX_MAGIC, S2_DUPLEX_OP_HB, 0u, 0u };
+            const int can_send_out = continuous || (n_frames - got_frames > 4u);
+            if (standalone) {
+                /* Standalone DWC3 AP: atomic single-URB [16 B hdr | payload], up to 4 pipelined. */
+                while (ok && pull && !draining && out_inflight < 4 && can_send_out) {
+                    int q = -1;
+                    for (int i = 0; i < DUPLEX_OUTQ; i++) if (opend[i] == 0) { q = i; break; }
+                    if (q < 0) break;
+                    s2_duplex_pkt pk;
+                    memset(&pk, 0, sizeof pk);
+                    if (pull(pull_ctx, &pk) != 1) break;
+                    if (pk.len > S2_DUPLEX_MAX_CHUNK || (pk.len & 3u) != 0u) continue;
+                    uint8_t *b = obuf + (size_t)q * (16u + S2_DUPLEX_MAX_CHUNK);
+                    uint32_t hdr[4] = { FPVS_DUPLEX_MAGIC, pk.op, pk.a0, pk.a1 };
                     memcpy(b, hdr, sizeof hdr);
-                    struct usbdevfs_urb *h = &ourb[2 * filler_q];
+                    if (pk.len) memcpy(b + 16u, pk.data, pk.len);
+                    struct usbdevfs_urb *h = &ourb[2 * q];
+                    memset(h, 0, sizeof *h);
+                    h->type = USBDEVFS_URB_TYPE_BULK;
+                    h->endpoint = (unsigned char)ep_out;
+                    h->flags = USBDEVFS_URB_ZERO_PACKET;
+                    h->buffer = b;
+                    h->buffer_length = (int)(16u + pk.len);
+                    h->usercontext = h;
+                    if (ioctl(fd, USBDEVFS_SUBMITURB, h) < 0) { ok = 0; break; }
+                    opend[q]++;
+                    out_inflight++;
+                }
+            } else {
+                /* Legacy stock AP: stop sending 4 frames before the end, one URB at a time + HB filler. */
+                if (ok && pay_q >= 0 && out_inflight == 0) {
+                    struct usbdevfs_urb *d = &ourb[2 * pay_q + 1];
+                    pay_q = -1;
+                    if (ioctl(fd, USBDEVFS_SUBMITURB, d) < 0) { ok = 0; break; }
+                    out_inflight++;
+                }
+                while (ok && pull && !draining && out_inflight == 0 && can_send_out) {
+                    int q = -1;
+                    for (int i = 0; i < DUPLEX_OUTQ; i++) if (opend[i] == 0) { q = i; break; }
+                    if (q < 0) break;
+                    s2_duplex_pkt pk;
+                    memset(&pk, 0, sizeof pk);
+                    if (pull(pull_ctx, &pk) != 1) break;
+                    if (pk.len > S2_DUPLEX_MAX_CHUNK || (pk.len & 3u) != 0u) continue;
+                    uint8_t *b = obuf + (size_t)q * (16u + S2_DUPLEX_MAX_CHUNK);
+                    uint32_t hdr[4] = { FPVS_DUPLEX_MAGIC, pk.op, pk.a0, pk.a1 };
+                    memcpy(b, hdr, sizeof hdr);
+                    if (pk.len) memcpy(b + 16u, pk.data, pk.len);
+                    struct usbdevfs_urb *h = &ourb[2 * q];
                     memset(h, 0, sizeof *h);
                     h->type = USBDEVFS_URB_TYPE_BULK;
                     h->endpoint = (unsigned char)ep_out;
@@ -1206,14 +1272,48 @@ static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
                     h->buffer_length = 16;
                     h->usercontext = h;
                     if (ioctl(fd, USBDEVFS_SUBMITURB, h) < 0) { ok = 0; break; }
-                    opend[filler_q]++;
+                    opend[q]++;
                     out_inflight++;
+                    if (pk.len) {
+                        struct usbdevfs_urb *d = &ourb[2 * q + 1];
+                        *d = *h;
+                        d->buffer = b + 16u;
+                        d->buffer_length = (int)pk.len;
+                        d->usercontext = d;
+                        d->status = 0;
+                        d->actual_length = 0;
+                        opend[q]++;
+                        pay_q = q;
+                    }
+                }
+                if (ok && pull && !draining && filler_q < 0 && out_inflight == 0 && can_send_out) {
+                    for (int i = 0; i < DUPLEX_OUTQ; i++) if (opend[i] == 0) { filler_q = i; break; }
+                    if (filler_q >= 0) {
+                        uint8_t *b = obuf + (size_t)filler_q * (16u + S2_DUPLEX_MAX_CHUNK);
+                        uint32_t hdr[4] = { FPVS_DUPLEX_MAGIC, S2_DUPLEX_OP_HB, 0u, 0u };
+                        memcpy(b, hdr, sizeof hdr);
+                        struct usbdevfs_urb *h = &ourb[2 * filler_q];
+                        memset(h, 0, sizeof *h);
+                        h->type = USBDEVFS_URB_TYPE_BULK;
+                        h->endpoint = (unsigned char)ep_out;
+                        h->buffer = b;
+                        h->buffer_length = 16;
+                        h->usercontext = h;
+                        if (ioctl(fd, USBDEVFS_SUBMITURB, h) < 0) { ok = 0; break; }
+                        opend[filler_q]++;
+                        out_inflight++;
+                    }
                 }
             }
             struct pollfd pfd = { .fd = fd, .events = POLLOUT };
-            int rem_ms = (int)((deadline > mono_us()) ? ((deadline - mono_us()) / 1000u + 1u) : 0u);
-            if (rem_ms > (pull ? 2 : 50)) rem_ms = pull ? 2 : 50;
-            if (rem_ms <= 0) { ok = 0; break; }
+            int rem_ms;
+            if (continuous) {
+                rem_ms = 2;
+            } else {
+                rem_ms = (int)((deadline > mono_us()) ? ((deadline - mono_us()) / 1000u + 1u) : 0u);
+                if (rem_ms > (pull ? 2 : 50)) rem_ms = pull ? 2 : 50;
+                if (rem_ms <= 0) { ok = 0; break; }
+            }
             int pr = poll(&pfd, 1, rem_ms);
             if (pr < 0) {
                 if (errno == EINTR) continue;
@@ -1221,7 +1321,7 @@ static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
                 break;
             }
             if (pr == 0) continue;
-            while (inflight > 0 && got_frames < n_frames && !aborted) {
+            while (inflight > 0 && (continuous || got_frames < n_frames) && !aborted) {
                 struct usbdevfs_urb *u = NULL;
                 if (ioctl(fd, USBDEVFS_REAPURBNDELAY, &u) < 0) {
                     if (errno == EAGAIN || errno == EINTR) break;
@@ -1241,7 +1341,7 @@ static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
                 const uint8_t *src = (const uint8_t *)u->buffer;
                 size_t rem = (size_t)u->actual_length;
                 size_t copy_len = rem;
-                while (copy_len > 0u && got_frames < n_frames) {
+                while (copy_len > 0u && (continuous || got_frames < n_frames)) {
                     const size_t wire = slot_fill < 64u ? 64u : slot_wire_bytes(slot_buf);
                     size_t need = wire - slot_fill;
                     size_t take = (copy_len < need) ? copy_len : need;
@@ -1259,7 +1359,7 @@ static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
                         }
                     }
                 }
-                if (!aborted && got_frames < n_frames && !(stop && *stop)) {
+                if (!aborted && (continuous || got_frames < n_frames) && !(stop && *stop)) {
                     u->actual_length = 0;
                     u->status = 0;
                     if (ioctl(fd, USBDEVFS_SUBMITURB, u) < 0) { ok = 0; break; }
@@ -1295,8 +1395,11 @@ static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
         free(obuf);
         for (int i = 0; i < N_URBS; i++) free(ubufs[i]);
         if ((aborted || !ok) && pull) {
-            /* The AP keeps its already-queued async IN chunks (and ends the stream once its pool
-             * fills): flush them so the next bridge command does not read FIQ1 data as its reply. */
+            if (!end_sent) {
+                uint32_t end_hdr[4] = { FPVS_DUPLEX_MAGIC, S2_DUPLEX_OP_END, 0u, 0u };
+                (void)usb_bulk(fd, ep_out, end_hdr, (unsigned)sizeof end_hdr, 100);
+            }
+            /* The AP may have one in-flight IN chunk queued: flush it before the next command. */
             uint8_t *junk = malloc(URB_CHUNK);
             int quiet = 0;
             uint64_t flush_end = mono_us() + 1500000u;
@@ -1311,7 +1414,7 @@ static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
     close(fd);
     free(slot_buf);
     if (out_frames) *out_frames = got_frames;
-    return (ok && got_frames == n_frames) ? 0 : -1;
+    return (ok && !continuous && got_frames == n_frames) ? 0 : -1;
 }
 
 static int sched_ctl(uint32_t op, const uint32_t *pay, size_t nwords, s2_sched_tlm *out, int timeout_ms) {
@@ -1508,6 +1611,10 @@ int s2_bridge_stream_fiq(uint32_t ant_select, uint32_t n_frames,
     (void)ant_select; (void)n_frames; (void)out_buf;
     (void)out_cap; (void)out_frames; (void)timeout_ms;
     return -1;
+}
+
+int s2_bridge_is_standalone(void) {
+    return 0;
 }
 
 int s2_bridge_stream_duplex(uint32_t ant_select, uint32_t n_frames,
