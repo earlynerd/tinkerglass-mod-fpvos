@@ -98,6 +98,7 @@ static void rxdfe_fill_slot(unsigned lane, uint32_t slot,
     d[7]  = rc->d7;
     d[29] = nco_step;
     d[32] = resamp_step;
+    d[35] = rc->d35;
     uint32_t tag = fpvos_l1c_lane_dump_tag(lane, g_rx_active_mask);
     d[39] = tag | ((g_rx_seq[lane] & 0xffu) << 8);
     g_rx_seq[lane]++;
@@ -359,6 +360,7 @@ static void rxdfe_switch_rate_live(uint32_t rate_mode, uint32_t custom_step)
             d[6]  = rc.d6;
             d[7]  = rc.d7;
             d[32] = step;
+            d[35] = rc.d35;
         }
     }
     cm7_dsb();

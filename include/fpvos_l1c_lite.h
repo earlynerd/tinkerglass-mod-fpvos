@@ -285,22 +285,25 @@ struct fpvos_l1c_rxdfe_cfg {
     uint32_t d6;
     uint32_t d7;
     uint32_t d32;
+    uint32_t d35;
     uint32_t block_bytes; /* bytes per 1 ms subframe in 8 B/sample IQ_RING */
     uint32_t ring_blocks; /* blocks fitting in IQ_RING_BASE (<= 737,280 B) */
     uint32_t lpf_mult;    /* RFIC analog RX LPF mult (20 MHz vs 33 MHz wideband) */
 };
 
 /* Compute RXDFE descriptor words for a supported rate mode. Returns 0 on success, -1 if invalid.
- * Hardware RXDFE DCOC stays ON (d6 bit 22 = 0) across all modes. */
+ * Hardware RXDFE DCOC stays ON (d6 bit 22 = 0) and ChFIR is bypassed (d6 bit 3 = 1) across all modes.
+ * d6[12:6] selects HBF decimation: 0x1f00 = /16 (15.4375 MHz), 0x1f80 = /8 (30.875 MHz). */
 static inline int fpvos_l1c_rate_params(uint32_t rate_mode, struct fpvos_l1c_rxdfe_cfg *out) {
     if (!out) return -1;
     switch (rate_mode) {
     case FPVOS_L1C_RATE_15M36:
         out->d0          = (80u << 17) | (6u << 13) | 72u; /* 0x00a0c048: 14 syms of 1024+72/80 = 15,360 */
         out->d1          = 0x100e0000u;
-        out->d6          = 0x3fb78001u; /* /16 path, HW DCOC ON (bit 22 = 0) */
+        out->d6          = 0x2ab79f09u; /* /16 HBF (0x1f00), ChFIR bypass, IQMC bypass, HW DCOC ON */
         out->d7          = 0xc146900cu; /* bits[31:29] = 6 (1024-sample /16 raw IQ mode) */
         out->d32         = FPVOS_L1C_RESAMP_15M36;
+        out->d35         = 0x00000007u; /* 64 * 15.36 / 122.88 - 1 */
         out->block_bytes = 122880u;
         out->ring_blocks = 6u;
         out->lpf_mult    = FPVOS_L1C_LPF_MULT_20M;
@@ -308,9 +311,10 @@ static inline int fpvos_l1c_rate_params(uint32_t rate_mode, struct fpvos_l1c_rxd
     case FPVOS_L1C_RATE_11M2:
         out->d0          = (96u << 17) | (6u << 13) | 96u; /* 0x00c0c060: 10 syms of 1024+96 = 11,200 */
         out->d1          = 0x100a0000u;
-        out->d6          = 0x3fb78001u; /* /16 path, HW DCOC ON (bit 22 = 0) */
+        out->d6          = 0x2ab79f09u; /* /16 HBF (0x1f00), ChFIR bypass, IQMC bypass, HW DCOC ON */
         out->d7          = 0xc146900cu; /* bits[31:29] = 6 (1024-sample /16 raw IQ mode) */
         out->d32         = FPVOS_L1C_RESAMP_11M2;
+        out->d35         = 0x00000007u;
         out->block_bytes = 89600u;
         out->ring_blocks = 8u;
         out->lpf_mult    = FPVOS_L1C_LPF_MULT_20M;
@@ -318,9 +322,10 @@ static inline int fpvos_l1c_rate_params(uint32_t rate_mode, struct fpvos_l1c_rxd
     case FPVOS_L1C_RATE_22M4:
         out->d0          = (192u << 17) | (7u << 13) | 192u; /* 0x0180e0c0: 10 syms of 2048+192 = 22,400 */
         out->d1          = 0x100a0000u;
-        out->d6          = 0x2ab79f89u; /* /8 path, ChFIR bypass, HW DCOC ON (bit 22 = 0) */
+        out->d6          = 0x2ab79f89u; /* /8 HBF (0x1f80), ChFIR bypass, IQMC bypass, HW DCOC ON */
         out->d7          = 0xe146900cu; /* bits[31:29] = 7 (2048-sample /8 wideband raw IQ) */
         out->d32         = FPVOS_L1C_RESAMP_22M4;
+        out->d35         = 0x0000000fu; /* 64 * 30.72 / 122.88 - 1 */
         out->block_bytes = 179200u;
         out->ring_blocks = 4u;
         out->lpf_mult    = FPVOS_L1C_LPF_MULT_33M;
@@ -331,6 +336,7 @@ static inline int fpvos_l1c_rate_params(uint32_t rate_mode, struct fpvos_l1c_rxd
         out->d6          = 0x2ab79f89u;
         out->d7          = 0xe146900cu;
         out->d32         = FPVOS_L1C_RESAMP_27M0;
+        out->d35         = 0x0000000fu;
         out->block_bytes = 131072u;
         out->ring_blocks = 4u;
         out->lpf_mult    = FPVOS_L1C_LPF_MULT_33M;
@@ -341,6 +347,7 @@ static inline int fpvos_l1c_rate_params(uint32_t rate_mode, struct fpvos_l1c_rxd
         out->d6          = 0x2ab79f89u;
         out->d7          = 0xe146900cu;
         out->d32         = FPVOS_L1C_RESAMP_17M0;
+        out->d35         = 0x0000000fu;
         out->block_bytes = 131072u;
         out->ring_blocks = 4u;
         out->lpf_mult    = FPVOS_L1C_LPF_MULT_33M;

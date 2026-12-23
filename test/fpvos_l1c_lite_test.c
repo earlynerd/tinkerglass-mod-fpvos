@@ -120,29 +120,32 @@ static void test_gain_and_amt_trims(void) {
 
 static void test_rxdfe_rates_and_tags(void) {
     struct fpvos_l1c_rxdfe_cfg rc;
-    /* 15.36 MS/s */
+    /* 15.36 MS/s (/16 HBF = 0x1f00, ChFIR bypassed, HW DCOC ON) */
     CHECK(fpvos_l1c_rate_params(FPVOS_L1C_RATE_15M36, &rc) == 0);
-    CHECK((rc.d6 & 0x00400000u) == 0u); /* HW DCOC ON */
-    CHECK((rc.d7 >> 29) == 6u);
+    CHECK(rc.d6 == 0x2ab79f09u && (rc.d6 & 0x1fc0u) == 0x1f00u);
+    CHECK((rc.d6 & 0x00400000u) == 0u && (rc.d6 & 8u) != 0u);
+    CHECK((rc.d7 >> 29) == 6u && rc.d32 == 0x20295555u && rc.d35 == 0x07u);
     CHECK(rc.block_bytes == 122880u && rc.ring_blocks == 6u);
     CHECK(rc.block_bytes * rc.ring_blocks <= 737280u);
 
-    /* 11.2 MS/s (5 MHz fpvOS) */
+    /* 11.2 MS/s (5 MHz fpvOS, /16 HBF = 0x1f00) */
     CHECK(fpvos_l1c_rate_params(FPVOS_L1C_RATE_11M2, &rc) == 0);
-    CHECK((rc.d6 & 0x00400000u) == 0u);
+    CHECK(rc.d6 == 0x2ab79f09u && (rc.d6 & 0x1fc0u) == 0x1f00u);
+    CHECK((rc.d6 & 0x00400000u) == 0u && (rc.d6 & 8u) != 0u);
     CHECK(rc.d0 == ((96u << 17) | (6u << 13) | 96u) && rc.d1 == 0x100a0000u);
-    CHECK(rc.d32 == 0x2c1b6db6u && rc.block_bytes == 89600u && rc.ring_blocks == 8u);
+    CHECK(rc.d32 == 0x2c1b6db6u && rc.d35 == 0x07u && rc.block_bytes == 89600u && rc.ring_blocks == 8u);
 
-    /* 22.4 MS/s (10 MHz fpvOS wideband) */
+    /* 22.4 MS/s (10 MHz fpvOS wideband, /8 HBF = 0x1f80) */
     CHECK(fpvos_l1c_rate_params(FPVOS_L1C_RATE_22M4, &rc) == 0);
-    CHECK((rc.d6 & 0x00400000u) == 0u);
-    CHECK((rc.d7 >> 29) == 7u && rc.d32 == 0x2c1b6db6u);
+    CHECK(rc.d6 == 0x2ab79f89u && (rc.d6 & 0x1fc0u) == 0x1f80u);
+    CHECK((rc.d6 & 0x00400000u) == 0u && (rc.d6 & 8u) != 0u);
+    CHECK((rc.d7 >> 29) == 7u && rc.d32 == 0x2c1b6db6u && rc.d35 == 0x0fu);
     CHECK(rc.block_bytes == 179200u && rc.ring_blocks == 4u);
     CHECK(rc.block_bytes * rc.ring_blocks <= 737280u);
 
     /* 27.0 MS/s wideband */
     CHECK(fpvos_l1c_rate_params(FPVOS_L1C_RATE_27M0, &rc) == 0);
-    CHECK(rc.d32 == 0x2497b425u);
+    CHECK(rc.d32 == 0x2497b425u && rc.d35 == 0x0fu);
 
     /* Invalid rate rejected */
     CHECK(fpvos_l1c_rate_params(99u, &rc) != 0);

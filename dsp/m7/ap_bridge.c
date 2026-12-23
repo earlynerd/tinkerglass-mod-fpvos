@@ -244,6 +244,9 @@ static uint32_t l1c_lite_rpc(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2)
     __asm__ volatile("dsb sy" ::: "memory");
     mb->req_seq = seq;
     __asm__ volatile("dsb sy" ::: "memory");
+    for (uint32_t s = 0u; s < 4000u; s++) {
+        if (mb->rsp_seq == seq) return mb->rsp_status;
+    }
     for (uint32_t t = 0u; t < 200u; t++) {
         if (mb->rsp_seq == seq) return mb->rsp_status;
         VTASK_DELAY(1u);
