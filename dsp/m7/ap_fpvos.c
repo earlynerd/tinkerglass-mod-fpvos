@@ -231,13 +231,29 @@ static uint32_t ap_ipc_ptr_to_global(uint32_t peer_core, uint32_t ptr) {
     return 0u;
 }
 
+static void ap_mbox_init_slot(uint32_t tx_slot, uint32_t local_slot, uint32_t peer_slot) {
+    REG32(MBOX_HW_BASE + (tx_slot << 6) + 0x00u) = (1u << local_slot);
+    REG32(MBOX_HW_BASE + (tx_slot << 6) + 0x04u) = (1u << peer_slot);
+    REG32(MBOX_HW_BASE + (tx_slot << 6) + 0x14u) = (1u << local_slot) | (1u << peer_slot);
+    cm7_dsb();
+}
+
 /* Complete AP-side Sparrow2 ipc.bin (0x61000000) channel handshakes and drain peer->AP rings
- * so stock cp.img and l1c.img unblock cleanly at boot without stock ap.img. */
+ * so stock cp.img and l1c.img unblock cleanly at boot without stock ap.img.
+ * Exact ownership rule (verified from Sparrow2 IPC table):
+ *   ctype 0/2 = src-owned, ctype 1/3 = dst-owned, ctype 4 = unused.
+ *   w3 encodes [7:0]=src_slot, [15:8]=src_notify, [23:16]=dst_slot, [31:24]=dst_notify. */
 static void ap_ipc_stub_poll(void) {
     if (REG32(IPC_TABLE_BASE) != IPC_TABLE_MAGIC) return;
+    if (g_ipc_bump == 0u) {
+        g_ipc_bump = IPC_POOL_BASE;
+        /* Configure AP's own mailbox slots: slot 2 (AP<->CP slot 6), slot 3 (AP<->L1C slot 9) */
+        ap_mbox_init_slot(2u, 2u, 6u);
+        ap_mbox_init_slot(3u, 3u, 9u);
+    }
+
     uint32_t n_rows = (REG32(IPC_TABLE_BASE + 4u) >> 8) & 0xffu;
     if (n_rows == 0u || n_rows > 25u) n_rows = 25u;
-    uint32_t now_ms = ap_now_ms();
 
     for (uint32_t ch = 0u; ch < n_rows; ch++) {
         uint32_t row = IPC_TABLE_BASE + 8u + ch * 20u;
@@ -248,62 +264,67 @@ static void ap_ipc_stub_poll(void) {
 
         uint32_t cid   = (w0 >> 16) & 0xffu;
         uint32_t ctype = (w0 >> 24) & 0xffu;
-        uint32_t peer  = (src == IPC_CORE_AP) ? dst : src;
+        if (ctype >= 4u) continue;
+
+        uint32_t owner = (ctype == 0u || ctype == 2u) ? src : dst;
         uint32_t dptr  = REG32(row + 16u);
 
         if (dptr == 0u) {
-            /* Publish AP-owned descriptors immediately for dst==AP, and after 50 ms for
-             * Type 1 src==AP channels if CP has not allocated them. */
-            if (dst == IPC_CORE_AP || (src == IPC_CORE_AP && ctype == 1u && now_ms >= 50u)) {
-                uint32_t w1 = REG32(row + 4u);
-                uint32_t w2 = REG32(row + 8u);
-                uint32_t rsz = (ctype == 4u) ? 0u : (w1 * w2);
-                if (rsz > 8192u) rsz = 8192u;
-                uint32_t da = ap_ipc_alloc(64u);
-                uint32_t ba = rsz ? ap_ipc_alloc(rsz) : 0u;
-                if (da != 0u && (rsz == 0u || ba != 0u)) {
-                    volatile struct s2_ipc_desc *d = (volatile struct s2_ipc_desc *)(uintptr_t)da;
-                    d->magic        = IPC_DESC_MAGIC;
-                    d->src_core     = (uint8_t)src;
-                    d->dst_core     = (uint8_t)dst;
-                    d->channel_id   = (uint8_t)cid;
-                    d->mode         = (ctype == 2u || ctype == 3u) ? 1u : 0u;
-                    d->channel_type = (uint8_t)ctype;
-                    d->pad          = 0u;
-                    d->ring_size    = rsz;
-                    d->item_size    = w2;
-                    d->src_slot     = 0u;
-                    d->src_notify   = 0u;
-                    d->dst_slot     = 0u;
-                    d->dst_notify   = 0u;
-                    d->owner_core   = IPC_CORE_AP;
-                    d->tx_open      = (src == IPC_CORE_AP) ? 1u : 0u;
-                    d->rx_open      = (dst == IPC_CORE_AP) ? 1u : 0u;
-                    d->prod         = 0u;
-                    d->cons         = 0u;
-                    d->buf_local    = ba;
-                    cm7_dsb();
-                    REG32(row + 16u) = da;
-                    cm7_dsb();
-                }
+            if (owner != IPC_CORE_AP) continue;
+            uint32_t w1 = REG32(row + 4u);
+            uint32_t w2 = REG32(row + 8u);
+            uint32_t w3 = REG32(row + 12u);
+            uint32_t mode = (ctype <= 1u) ? 0u : 1u;
+            uint32_t buf_bytes = (mode == 0u) ? (w1 * w2) : w2;
+            if (buf_bytes > 8192u) buf_bytes = 8192u;
+            uint32_t da = ap_ipc_alloc(64u);
+            uint32_t ba = buf_bytes ? ap_ipc_alloc(buf_bytes) : 0u;
+            if (da != 0u && (buf_bytes == 0u || ba != 0u)) {
+                volatile struct s2_ipc_desc *d = (volatile struct s2_ipc_desc *)(uintptr_t)da;
+                d->magic        = IPC_DESC_MAGIC;
+                d->src_core     = (uint8_t)src;
+                d->dst_core     = (uint8_t)dst;
+                d->channel_id   = (uint8_t)cid;
+                d->mode         = (uint8_t)mode;
+                d->channel_type = (uint8_t)ctype;
+                d->pad          = 0u;
+                d->ring_size    = (mode == 0u) ? w1 : w2;
+                d->item_size    = w2;
+                d->src_slot     = (uint8_t)(w3 & 0xffu);
+                d->src_notify   = (uint8_t)((w3 >> 8) & 0xffu);
+                d->dst_slot     = (uint8_t)((w3 >> 16) & 0xffu);
+                d->dst_notify   = (uint8_t)((w3 >> 24) & 0xffu);
+                d->owner_core   = IPC_CORE_AP;
+                d->tx_open      = (src == IPC_CORE_AP) ? 1u : 0u;
+                d->rx_open      = (dst == IPC_CORE_AP) ? 1u : 0u;
+                d->prod         = 0u;
+                d->cons         = 0u;
+                d->buf_local    = ba;
+                cm7_dsb();
+                REG32(row + 16u) = da;
+                cm7_dsb();
             }
             continue;
         }
 
-        uint32_t gaddr = ap_ipc_ptr_to_global(peer, dptr);
+        uint32_t gaddr = ap_ipc_ptr_to_global(owner, dptr);
         if (gaddr == 0u) continue;
         volatile struct s2_ipc_desc *d = (volatile struct s2_ipc_desc *)(uintptr_t)gaddr;
         if (d->magic != IPC_DESC_MAGIC) continue;
-        if (src == IPC_CORE_AP) {
-            if (d->tx_open == 0u) d->tx_open = 1u;
-            d->src_notify = 0u;
+        if (src == IPC_CORE_AP && d->tx_open == 0u) {
+            d->tx_open = 1u;
+            cm7_dsb();
         }
         if (dst == IPC_CORE_AP) {
-            if (d->rx_open == 0u) d->rx_open = 1u;
-            d->dst_notify = 0u;
-            if (d->cons != d->prod) d->cons = d->prod;
+            if (d->rx_open == 0u) {
+                d->rx_open = 1u;
+                cm7_dsb();
+            }
+            if (d->cons != d->prod) {
+                d->cons = d->prod;
+                cm7_dsb();
+            }
         }
-        cm7_dsb();
     }
 
     /* Ack any incoming hardware mailbox doorbells targeting AP slots 0..3 */
@@ -497,7 +518,7 @@ static uint32_t tune_5g(uint32_t nf, uint32_t bw_arg, uint32_t *out_ms) {
     if (bw_hi == 0u) bw_hi = (4u << 16);
 
     uint32_t cur = 0u, t0 = ap_now_ms(), ms = 0u;
-    while ((ms = (uint32_t)(ap_now_ms() - t0)) < 2000u) {
+    while ((ms = (uint32_t)(ap_now_ms() - t0)) < 3000u) {
         if (REG32(G3_SCAN_SLOT0_A) != (bw_hi | nf)) {
             if (bw == 4u || bw == 5u) REG32(G3_SCAN_SLOT1_BW) = bw;
             uint32_t flg = REG32(G3_SCAN_SLOT1_A) & 0x0000ffffu;

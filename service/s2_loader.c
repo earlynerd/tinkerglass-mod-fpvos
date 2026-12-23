@@ -904,6 +904,11 @@ int s2_bridge_tune_5g(uint32_t freq_mhz, uint32_t bw_code, s2_rx_stats *out, int
             fprintf(stderr, "s2_loader: tune_5g diag l1c(magic=0x%08x ipc=%u c44b=%u rfc=%u rxdfe=%u msg=0x%x)\n",
                     ls.magic, ls.ipc_calls, ls.c44b_calls, ls.rfc_calls, ls.rxdfe_calls, ls.last_msg_id);
         }
+        uint32_t sinfo[24] = { 0 };
+        if (s2_bridge_read_shm(0x61000400u, sinfo, sizeof sinfo, 1000) == 0) {
+            fprintf(stderr, "s2_loader: tune_5g diag sinfo(rdy=0x%08x cp_asrt=0x%08x l1c_asrt=0x%08x role=0x%02x dsp_asrt=0x%08x)\n",
+                    sinfo[8], sinfo[9], sinfo[10], (sinfo[18] >> 24) & 0xffu, sinfo[21]);
+        }
         uint32_t ipc_tbl[2 + 25 * 5];
         if (s2_bridge_read_shm((uint32_t)TG_S2DSP_IPC_TABLE_BASE, ipc_tbl, sizeof ipc_tbl, 1000) == 0 &&
             ipc_tbl[0] == 0xdeadbeefu) {
@@ -913,10 +918,10 @@ int s2_bridge_tune_5g(uint32_t freq_mhz, uint32_t bw_code, s2_rx_stats *out, int
                 uint32_t ch = k_chs[i];
                 uint32_t r0 = ipc_tbl[2u + ch * 5u];
                 uint32_t dp = ipc_tbl[2u + ch * 5u + 4u];
-                uint32_t src = r0 & 0xffu, dst = (r0 >> 8) & 0xffu;
+                uint32_t src = r0 & 0xffu, dst = (r0 >> 8) & 0xffu, ctype = (r0 >> 24) & 0xffu;
+                uint32_t own = (ctype == 0u || ctype == 2u) ? src : dst;
                 uint32_t ga = dp;
                 if ((dp & 0xff000000u) == 0x20000000u) {
-                    uint32_t own = (dst != 0u) ? dst : src;
                     if (own == 0x20u) ga = 0x70200000u | (dp & 0x00ffffffu);
                     else if (own == 0x40u) ga = 0x71200000u | (dp & 0x00ffffffu);
                 }
