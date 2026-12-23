@@ -330,6 +330,10 @@ static inline int s2_dwc3_enable_bulk_eps(struct s2_dwc3_dev *d)
     uint32_t burst = is_ss ? 15u : 0u; /* 16-packet SS burst = 16 KiB */
     d->bulk_mps = mps;
 
+    /* Disable before re-initializing (required on SET_INTERFACE / SET_CONFIGURATION re-init) */
+    S2_REG32(DWC3_DALEPENA) &= ~((1u << 2) | (1u << 3));
+    cm7_dsb();
+
     if (s2_dwc3_ep_cmd(0u, DWC3_DEPCMD_STARTCFG | DWC3_DEPCMD_PARAM(2u), 0u, 0u, 0u, 0) != 0) {
         return -1;
     }
@@ -348,6 +352,11 @@ static inline int s2_dwc3_enable_bulk_eps(struct s2_dwc3_dev *d)
 
     S2_REG32(DWC3_DALEPENA) |= (1u << 2) | (1u << 3);
     cm7_dsb();
+
+    /* Explicitly reset SS sequence numbers / HS data toggles to 0 per DWC3 Databook §8.1.5 */
+    (void)s2_dwc3_ep_cmd(2u, DWC3_DEPCMD_CLEARSTALL, 0u, 0u, 0u, 0);
+    (void)s2_dwc3_ep_cmd(3u, DWC3_DEPCMD_CLEARSTALL, 0u, 0u, 0u, 0);
+
     d->ep1_out_rsc     = 0u;
     d->ep1_in_rsc      = 0u;
     d->ep1_out_busy    = 0u;
@@ -607,6 +616,18 @@ static inline void s2_dwc3_handle_setup(struct s2_dwc3_dev *d)
             return;
 
         case 0x0bu: /* SET_INTERFACE */
+            if ((s.wValue & 0xffu) != 0u || (s.wIndex & 0xffu) != 0u) {
+                s2_dwc3_ep0_stall(d);
+                return;
+            }
+            if (d->configured) {
+                /* Linux usbfs close(fd) sends SET_INTERFACE(0, 0) and resets xHCI SS
+                 * packet sequence numbers to 0: stop active EP1 transfers and re-init
+                 * EP1 OUT/IN so DWC3 hardware SeqNum / data toggle resets to 0 too. */
+                s2_dwc3_stop_ep_if_active(2u, &d->ep1_out_rsc);
+                s2_dwc3_stop_ep_if_active(3u, &d->ep1_in_rsc);
+                (void)s2_dwc3_enable_bulk_eps(d);
+            }
             d->ep0_state = S2_EP0_STATUS_2;
             return;
 
@@ -723,12 +744,14 @@ static inline uint32_t s2_dwc3_poll(struct s2_dwc3_dev *d)
             if (ep == 0u || ep == 1u) {
                 s2_dwc3_handle_ep0_event(d, ep, etype);
             } else if (ep == 2u && etype == DWC3_DEPEVT_XFERCOMPLETE) {
+                if (!d->ep1_out_busy) continue;
                 uint32_t rem = d->dma->ep1_out_trb.size & 0x00ffffffu;
                 d->ep1_out_len  = (d->ep1_out_len >= rem) ? (d->ep1_out_len - rem) : 0u;
                 d->ep1_out_rsc  = 0u;
                 d->ep1_out_busy = 0u;
                 d->ep1_out_done = 1u;
             } else if (ep == 3u && etype == DWC3_DEPEVT_XFERCOMPLETE) {
+                if (!d->ep1_in_busy) continue;
                 d->ep1_in_rem = d->dma->ep1_in_trb[0].size & 0x00ffffffu;
                 d->ep1_in_rsc = 0u;
                 if (d->ep1_in_need_zlp) {

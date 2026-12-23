@@ -161,33 +161,53 @@ struct __attribute__((packed)) fpvs_rsp {
 };
 
 static struct s2_dwc3_dev g_usb;
+static uint32_t g_cyc_per_ms;
 static uint32_t g_ms_last_cyc, g_ms_rem_cyc, g_ms_now;
 static uint8_t  g_scratch[MAX_SHM_XFER];
+
+static uint32_t bb_since(uint32_t t0) {
+    return fpvos_sched_sub(fpvos_sched_lin(REG32(BB_TIMER_0)), t0);
+}
+
+static void ap_calibrate_clock(void) {
+    g_cyc_per_ms = AP_CYC_PER_MS;
+    uint32_t bb0 = fpvos_sched_lin(REG32(BB_TIMER_0));
+    uint32_t c0  = cm7_cycles();
+    while (bb_since(bb0) < 122880u && (uint32_t)(cm7_cycles() - c0) < 1000000u) {
+        cm7_nop();
+    }
+    uint32_t dc = (uint32_t)(cm7_cycles() - c0);
+    if (bb_since(bb0) >= 122880u && dc >= 100000u && dc <= 1000000u) {
+        g_cyc_per_ms = dc;
+    }
+}
 
 static uint32_t ap_now_ms(void) {
     uint32_t cur = cm7_cycles();
     uint32_t dc = cur - g_ms_last_cyc;
+    uint32_t cpm = g_cyc_per_ms;
     g_ms_last_cyc = cur;
-    if (dc >= AP_CYC_PER_MS) {
-        uint32_t ms = dc / AP_CYC_PER_MS;
+    if (dc >= cpm) {
+        uint32_t ms = dc / cpm;
         g_ms_now += ms;
-        dc -= ms * AP_CYC_PER_MS;
+        dc -= ms * cpm;
     }
     g_ms_rem_cyc += dc;
-    if (g_ms_rem_cyc >= AP_CYC_PER_MS) {
-        g_ms_rem_cyc -= AP_CYC_PER_MS;
+    if (g_ms_rem_cyc >= cpm) {
+        g_ms_rem_cyc -= cpm;
         g_ms_now++;
     }
     return g_ms_now;
 }
 
 static void ap_delay_ms(uint32_t ms) {
-    uint32_t t0 = cm7_cycles();
+    uint32_t fallback = g_cyc_per_ms + (g_cyc_per_ms >> 2);
     for (uint32_t i = 0u; i < ms; i++) {
-        while ((uint32_t)(cm7_cycles() - t0) < AP_CYC_PER_MS) {
+        uint32_t bb0 = fpvos_sched_lin(REG32(BB_TIMER_0));
+        uint32_t c0  = cm7_cycles();
+        while (bb_since(bb0) < 122880u && (uint32_t)(cm7_cycles() - c0) < fallback) {
             (void)s2_dwc3_poll(&g_usb);
         }
-        t0 += AP_CYC_PER_MS;
     }
     (void)ap_now_ms();
 }
@@ -316,7 +336,7 @@ static uint32_t tune_5g(uint32_t nf, uint32_t bw_arg, uint32_t *out_ms) {
     if (bw_hi == 0u) bw_hi = (4u << 16);
 
     uint32_t cur = 0u, ms = 0u;
-    for (; ms < 2500u; ms++) {
+    for (; ms < 3200u; ms++) {
         if (REG32(G3_SCAN_SLOT0_A) != (bw_hi | nf)) {
             if (bw == 4u || bw == 5u) REG32(G3_SCAN_SLOT1_BW) = bw;
             uint32_t flg = REG32(G3_SCAN_SLOT1_A) & 0x0000ffffu;
@@ -676,10 +696,6 @@ _Static_assert(64u + FPVOS_WORDS_END + 16u <= WIRE_WORDS_TLM && WIRE_WORDS_TLM +
 enum { DSP_STOCK, DSP_ARMED, DSP_RUNS, DSP_FAILED };
 static uint32_t g_dsp_state, g_dsp_boot, g_dsp_boot_ticks, g_dsp_jobs, g_dsp_late, g_dsp_bad, g_dsp_ticks, g_dsp_max,
                 g_dsp_c44b, g_dsp_at_bb, g_dsp_t0_bb, g_dsp_t0_cyc, g_dsp_tries;
-
-static uint32_t bb_since(uint32_t t0) {
-    return fpvos_sched_sub(fpvos_sched_lin(REG32(BB_TIMER_0)), t0);
-}
 
 /* Convert 122.88 MHz BB ticks to 624 MHz equivalent for s2_dsp_image_report() compatibility (624 / 122.88 = 650 / 128). */
 static inline uint32_t bb_to_624(uint32_t bb_ticks) {
@@ -1391,13 +1407,15 @@ static void handle_fpvs_cmd(const struct fpvs_req *req) {
         int in_shm  = (addr >= SHM_MIN && addr <= SHM_MAX - len);
         int in_itcm = (addr >= L1C_ITCM_RO_MIN && addr <= L1C_ITCM_RO_MAX - len);
         int in_l1c  = (addr >= L1C_DTCM_RO_MIN && addr <= L1C_DTCM_RO_MAX - len);
+        int in_cp   = (addr >= 0x70200000u && addr <= 0x70270000u - len);
         int in_rf   = (addr >= 0x52000000u && addr <= 0x52090000u - len);
         int in_afe  = (addr >= 0x48058000u && addr <= 0x4805a000u - len);
-        int in_asrt = (addr >= 0x61000400u && addr <= 0x61000600u - len);
+        int in_pmu  = (addr >= PMU_BASE && addr <= PMU_BASE + 0x200u - len);
+        int in_asrt = (addr >= 0x61000000u && addr <= 0x61002000u - len);
         int in_dmem = (addr >= (uint32_t)TG_S2DSP_DSP_DMEM_AXI &&
                        addr <= (uint32_t)TG_S2DSP_DSP_DMEM_AXI + 0x80000u - len);
         if (len == 0u || len > MAX_SHM_XFER ||
-            (!in_shm && !in_itcm && !in_l1c && !in_rf && !in_afe && !in_asrt && !in_dmem)) {
+            (!in_shm && !in_itcm && !in_l1c && !in_cp && !in_rf && !in_afe && !in_pmu && !in_asrt && !in_dmem)) {
             send_rsp(CMD_READ_SHM, 0xe0000001u, NULL, 0u);
             break;
         }
@@ -1835,6 +1853,7 @@ static void handle_fpvs_cmd(const struct fpvs_req *req) {
 int main(void) {
     s2_ap_mpu_init_fpvos();
     cm7_dwt_init();
+    ap_calibrate_clock();
     g_ms_last_cyc = cm7_cycles();
 
     (void)s2_dwc3_init(&g_usb, S2_DWC3_DMA_POOL_BASE);
