@@ -867,7 +867,7 @@ static void join_fill_args(int argc, char **argv, int *ok, const char **assets, 
             fe->fem_bank1_rx = 0x4bu;
         }
         else if (i == 2 && !strcmp(a, "--session")) { /* handled by cmd_join */ }
-        else if (!strcmp(a, "--free-run") || !strcmp(a, "--no-seek") || !strcmp(a, "--no-both")) { /* handled by cmd_join */ }
+        else if (!strcmp(a, "--free-run") || !strcmp(a, "--no-seek") || !strcmp(a, "--no-both") || !strcmp(a, "--l1c-lite")) { /* handled by cmd_join */ }
         else if (!strcmp(a, "--rxdfe-report")) g_join_rxdfe_report = 1;
         else {
             fprintf(stderr, "join: unknown option %s\n", a);
@@ -1304,12 +1304,18 @@ int cmd_join(int argc, char **argv) {
     const char *re = getenv("FPVOS_RING");
     uint32_t stream_f = (ant < 4u && !(re && re[0] == '0')) ? S2_STREAM_F_RING | S2_STREAM_F_HOLD : 0u;
     int both = 1;
+    const char *lite_env = getenv("FPVOS_L1C_LITE");
+    int l1c_lite = (lite_env && atoi(lite_env) != 0);
+    int lat_explicit = 0;
     c->seek = !bind; /* what is known is the air unit from before */
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--free-run")) c->free_run = 1;
         if (!strcmp(argv[i], "--no-seek")) c->seek = 0;
         if (!strcmp(argv[i], "--no-both")) both = 0;
+        if (!strcmp(argv[i], "--l1c-lite")) l1c_lite = 1;
+        if (!strncmp(argv[i], "--latency=", 10)) lat_explicit = 1;
     }
+    if (l1c_lite && !lat_explicit) lat = (int32_t)TG_S2DSP_L1C_LITE_RFC_LATENCY_TICKS;
     c->secs = secs;
     c->live_tx = live;
     c->session = argc > 2 && !strcmp(argv[2], "--session");
@@ -1391,7 +1397,8 @@ int cmd_join(int argc, char **argv) {
 
     size_t ap_len = 0, l1c_len = 0;
     uint8_t *ap_hook = mem_ok ? load_asset_file("fpvos_ap_hook.bin", 24576u, &ap_len) : NULL;
-    uint8_t *l1c_hook = mem_ok ? load_asset_file("fpvos_l1c_hook.bin", 4096u, &l1c_len) : NULL;
+    uint8_t *l1c_hook = mem_ok ? load_asset_file(l1c_lite ? "fpvos_l1c_standalone.bin" : "fpvos_l1c_hook.bin",
+                                                 l1c_lite ? 65536u : 4096u, &l1c_len) : NULL;
     int loaded = 0;
     pthread_t rx_thr, au_thr;
     int rx_thr_ok = 0, au_thr_ok = 0;
@@ -1401,9 +1408,14 @@ int cmd_join(int argc, char **argv) {
         memset(&plan, 0, sizeof plan);
         plan.ap_hook = ap_hook;
         plan.ap_hook_len = ap_len;
-        plan.l1c_hook = l1c_hook;
-        plan.l1c_hook_len = l1c_len;
-        plan.widen_5g_band = 1;
+        if (l1c_lite) {
+            plan.l1c_standalone = l1c_hook;
+            plan.l1c_standalone_len = l1c_len;
+        } else {
+            plan.l1c_hook = l1c_hook;
+            plan.l1c_hook_len = l1c_len;
+            plan.widen_5g_band = 1;
+        }
         loaded = (fpvos_radio_load(&plan, &g_stop) == 0);
     }
     int tuned = 0;

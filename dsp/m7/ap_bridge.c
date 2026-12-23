@@ -25,6 +25,7 @@
 #include "../../include/fpvos_search.h"
 #include "../../include/fpvos_track.h"
 #include "../../include/fpvos_tx_sched.h"
+#include "../../include/fpvos_l1c_lite.h"
 #include "../../gen/tg_fpvos_contract.h"
 
 typedef int      (*omc_init_fn)(void);
@@ -64,6 +65,7 @@ typedef void     (*pkt_free_fn)(void *pkt);
 #define DWT_CYCCNT          0xe0001004u
 #define M7_SCB_DCCMVAC      (*(volatile uint32_t *)0xe000ef68u)
 
+__attribute__((noinline, minsize))
 static void dcache_clean_range(uint32_t addr, uint32_t len) {
     uint32_t p = addr & ~31u;
     uint32_t end = addr + len;
@@ -224,7 +226,33 @@ static void map_shareram_mpu_r12(void) {
     __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
 }
 
+__attribute__((noinline, minsize))
+static int l1c_lite_on(void) {
+    return REG32((uint32_t)TG_S2DSP_L1C_DTCM_GLOBAL) == (uint32_t)TG_S2DSP_L1C_LITE_MAGIC;
+}
+
+__attribute__((noinline, minsize))
+static uint32_t l1c_lite_rpc(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2) {
+    volatile struct fpvos_l1c_mbox *mb = (volatile struct fpvos_l1c_mbox *)(uintptr_t)TG_S2DSP_L1C_DTCM_GLOBAL;
+    uint32_t seq = mb->req_seq + 1u;
+    if (seq == 0u) seq = 1u;
+    mb->req_op = op;
+    mb->req_args[0] = a0;
+    mb->req_args[1] = a1;
+    mb->req_args[2] = a2;
+    __asm__ volatile("dsb sy" ::: "memory");
+    mb->req_seq = seq;
+    __asm__ volatile("dsb sy" ::: "memory");
+    for (uint32_t t = 0u; t < 200u; t++) {
+        if (mb->rsp_seq == seq) return mb->rsp_status;
+        VTASK_DELAY(1u);
+    }
+    return FPVOS_L1C_TIMEOUT;
+}
+
+__attribute__((noinline, minsize))
 static uint32_t get_live_dump_base(void) {
+    if (l1c_lite_on()) return IQ_DUMP_FALLBACK;
     uint32_t base = REG32(L1C_DUMP_BASE_PTR);
     if (base < 0x50000000u || base > 0x53000000u || (base & 0xfffu) != 0u)
         base = IQ_DUMP_FALLBACK;
@@ -237,23 +265,38 @@ static int is_valid_nf(uint32_t nf) {
     return 0;
 }
 
+__attribute__((noinline, minsize))
 static void search_release(void) {
+    if (l1c_lite_on()) return;
     if (REG32(L1C_SEARCH_BR) == L1C_SEARCH_HOLD) {
         REG32(L1C_SEARCH_BR) = L1C_SEARCH_STOCK;
         __asm__ volatile("dsb sy\n\t" ::: "memory");
     }
 }
 
+__attribute__((noinline, minsize))
 static void search_hold(void) {
+    if (l1c_lite_on()) return;
     if (REG32(L1C_SEARCH_BR) == L1C_SEARCH_STOCK) {
         REG32(L1C_SEARCH_BR) = L1C_SEARCH_HOLD;
         __asm__ volatile("dsb sy\n\t" ::: "memory");
     }
 }
 
+__attribute__((noinline, minsize))
 static uint32_t tune_5g(uint32_t nf, uint32_t bw_arg, uint32_t *out_ms) {
     uint32_t bw = bw_arg & 0xffu;
     uint32_t do_hold = (bw_arg & 0x100u) ? 0u : 1u; /* bit 8 = no-hold fast scan mode */
+
+    if (l1c_lite_on()) {
+        REG32(L1C_CTRL_BASE + 0x90u) = 0u;
+        uint32_t t0 = XTASK_GET_TICK();
+        uint32_t rate = (bw == 5u) ? FPVOS_L1C_RATE_22M4 : FPVOS_L1C_RATE_15M36;
+        uint32_t st = l1c_lite_rpc(FPVOS_L1C_CMD_TUNE, nf, 0x03u | (rate << 8), FPVOS_L1C_GAIN_DB_MAX);
+        if (out_ms) *out_ms = XTASK_GET_TICK() - t0;
+        volatile struct fpvos_l1c_mbox *mb = (volatile struct fpvos_l1c_mbox *)(uintptr_t)TG_S2DSP_L1C_DTCM_GLOBAL;
+        return (st == FPVOS_L1C_OK) ? (mb->cur_nf & 0xffffu) : 0u;
+    }
 
     search_release();
     REG32(L1C_CTRL_BASE + 8u) = 0u; /* release L1C scan-lock while retuning */
@@ -305,8 +348,10 @@ static uint32_t tune_5g(uint32_t nf, uint32_t bw_arg, uint32_t *out_ms) {
     return cur;
 }
 
+__attribute__((noinline, minsize))
 static void fill_rx_stats(uint32_t out[12], uint32_t second_word) {
-    out[0]  = REG32(L1C_RF_CUR_NF);
+    int lite = l1c_lite_on();
+    out[0]  = lite ? ((volatile struct fpvos_l1c_mbox *)(uintptr_t)TG_S2DSP_L1C_DTCM_GLOBAL)->cur_nf : REG32(L1C_RF_CUR_NF);
     out[1]  = second_word;
     out[2]  = REG32(RXDFE_POWER(0u));
     out[3]  = REG32(RXDFE_POWER(1u));
@@ -316,7 +361,7 @@ static void fill_rx_stats(uint32_t out[12], uint32_t second_word) {
     out[7]  = REG32(RXDFE_TICKS(1u));
     out[8]  = REG32(RXDFE_TICKS(2u));
     out[9]  = REG32(RXDFE_TICKS(3u));
-    out[10] = REG32(L1C_SEARCH_BR);
+    out[10] = lite ? L1C_SEARCH_HOLD : REG32(L1C_SEARCH_BR);
     out[11] = REG32(MBOX_HEARTBEAT);
 }
 
@@ -550,22 +595,37 @@ static uint32_t rfspi0_write(uint32_t word) {
 /* Both antennas: g_rxg[].down (or, for the bench, g_rxg_fix) steps below the gain the stock L1C had set when this was first used */
 __attribute__((noinline, minsize))
 static void rxgain_apply(void) {
-    const uint32_t t = REG32((uint32_t)TG_S2DSP_L1C_RX_GAIN_TABLE_PTR);
-    if (t < 0x73002b54u || t > 0x73003000u || (t & 3u)) { g_rxg_err++; return; }
-    for (uint32_t a = 0u; !g_rxg_on && a < 2u; a++) {
-        uint32_t byte = (RXGAIN_WORD(a) >> 17) & 0xffu, k = 0u;
-        while (k < RXGAIN_STEPS && (REG32(t + 4u * k) & 0xffu) != byte) k++;
-        if (k == RXGAIN_STEPS) { g_rxg_err++; return; }
-        g_rxg_base[a] = k;
+    const int lite = l1c_lite_on();
+    const uint32_t t = lite ? 0u : REG32((uint32_t)TG_S2DSP_L1C_RX_GAIN_TABLE_PTR);
+    if (!lite) {
+        if (t < 0x73002b54u || t > 0x73003000u || (t & 3u)) { g_rxg_err++; return; }
+        for (uint32_t a = 0u; !g_rxg_on && a < 2u; a++) {
+            uint32_t byte = (RXGAIN_WORD(a) >> 17) & 0xffu, k = 0u;
+            while (k < RXGAIN_STEPS && (REG32(t + 4u * k) & 0xffu) != byte) k++;
+            if (k == RXGAIN_STEPS) { g_rxg_err++; return; }
+            g_rxg_base[a] = k;
+        }
     }
     g_rxg_on = 1u;
-    uint32_t bad = rfspi0_write(0x7c00u); /* register bank 0, as the stock lists do */
+    uint32_t bad = 0u, packed = 0u;
+    if (lite) {
+        for (uint32_t a = 0u; a < 2u; a++) {
+            uint32_t d = g_rxg_fix == RXGAIN_AUTO ? g_rxg[a].down : (g_rxg_fix & 63u);
+            if (d >= RXGAIN_STEPS) d = RXGAIN_STEPS - 1u;
+            packed |= (d << (a << 3));
+        }
+        bad = (l1c_lite_rpc(FPVOS_L1C_CMD_SET_GAIN_STEPS, 0x03u, packed, 0u) != FPVOS_L1C_OK);
+    } else {
+        bad = rfspi0_write(0x7c00u); /* register bank 0, as the stock lists do */
+    }
+    volatile struct fpvos_l1c_mbox *mb = (volatile struct fpvos_l1c_mbox *)(uintptr_t)TG_S2DSP_L1C_DTCM_GLOBAL;
     for (uint32_t a = 0u; a < 2u; a++) {
         const uint32_t down = g_rxg_fix == RXGAIN_AUTO ? g_rxg[a].down : g_rxg_fix & 63u;
         uint32_t k = g_rxg_base[a] + down;
         if (k >= RXGAIN_STEPS) k = RXGAIN_STEPS - 1u;
-        const uint32_t byte = REG32(t + 4u * k) & 0xffu;
-        if (!bad) bad = rfspi0_write((a ? 0x2d00u : 0x2500u) | byte);
+        const uint32_t byte = lite ? mb->gain_byte[a] : (REG32(t + 4u * k) & 0xffu);
+        if (lite) k = mb->gain_idx[a];
+        else if (!bad) bad = rfspi0_write((a ? 0x2d00u : 0x2500u) | byte);
         g_rxg_tlm[a] = 0x80000000u | down << 24 | (g_rxg_err & 0xffu) << 16 | k << 8 | byte;
         if (!bad && g_rxg[a].wait) g_comb_new = 4u; /* blocks from before are still in the ring */
         if (!bad) fpvos_rx_gain_written(&g_rxg[a]);
@@ -613,7 +673,7 @@ static void rxgain_keep(void) {
 #define RING_BLOCKS_MAX     8u
 #define RING_BEHIND_MAX     (RING_BLOCKS - 2u)
 #define HOLD_MIN_C44B       600u
-#define SEARCH_IS_HELD()    (REG32(L1C_SEARCH_BR) == L1C_SEARCH_HOLD ? 1u : 0u)
+#define SEARCH_IS_HELD()    ((l1c_lite_on() || REG32(L1C_SEARCH_BR) == L1C_SEARCH_HOLD) ? 1u : 0u)
 #define RING_INSIDE         12288u /* the pointer enters a block, by ~4 KiB, before its subframe is over */
 #define RING_WRITTEN_TICKS  36864u /* 300 us into a subframe: the block of the one before is there */
 #define RING_STAMP_TICKS    5560u  /* where the receiver settled for the L1C's stamps: keeps the reply timing */
@@ -1174,6 +1234,7 @@ static int async_pool_drain(void) {
     return -1;
 }
 
+__attribute__((noinline, minsize))
 static int async_alloc_pair(void *dev, uint32_t duplex, uint32_t *out_i0, uint32_t *out_i1) {
     struct ap_async_desc *pool = (struct ap_async_desc *)(uintptr_t)AP_ASYNC_DESC_BASE;
     for (uint32_t wait = 0u; wait < 200u; wait++) {
@@ -1192,6 +1253,7 @@ static int async_alloc_pair(void *dev, uint32_t duplex, uint32_t *out_i0, uint32
     return -1;
 }
 
+__attribute__((noinline, minsize))
 static int async_submit(void *dev, uint32_t desc_idx, uint32_t baddr, uint32_t len) {
     struct ap_async_desc *pool = (struct ap_async_desc *)(uintptr_t)AP_ASYNC_DESC_BASE;
     struct ap_async_desc *d = &pool[desc_idx];
@@ -1242,7 +1304,7 @@ static void dwt_enable(void) {
 
 __attribute__((noinline, minsize))
 static void iq_ring_stop(uint32_t base) {
-    REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
+    if (!l1c_lite_on()) REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
     REG32(base + 0x38u) = 1u;
     __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
 }
@@ -1265,12 +1327,14 @@ static void iq_ring_prepare(uint32_t base) {
     __asm__ volatile("isb sy\n\tdsb sy\n\t" ::: "memory");
     REG32(base + 0x30u) = 0u;
 
-    REG32(L1C_RXDFE_DUMP_CTL + 0x04u) = 0u;
-    REG32(L1C_RXDFE_DUMP_CTL + 0x08u) = 0xffffu;
-    REG32(L1C_RXDFE_DUMP_CTL + 0x0cu) = 0u;
-    REG32(L1C_RXDFE_DUMP_CTL + 0x10u) = 0u;
-    REG32(L1C_RXDFE_DUMP_CTL + 0x14u) = 0u;
-    REG32(L1C_RXDFE_DUMP_CTL + 0x20u) = 0u;
+    if (!l1c_lite_on()) {
+        REG32(L1C_RXDFE_DUMP_CTL + 0x04u) = 0u;
+        REG32(L1C_RXDFE_DUMP_CTL + 0x08u) = 0xffffu;
+        REG32(L1C_RXDFE_DUMP_CTL + 0x0cu) = 0u;
+        REG32(L1C_RXDFE_DUMP_CTL + 0x10u) = 0u;
+        REG32(L1C_RXDFE_DUMP_CTL + 0x14u) = 0u;
+        REG32(L1C_RXDFE_DUMP_CTL + 0x20u) = 0u;
+    }
     __asm__ volatile("dsb sy\n\t" ::: "memory");
 }
 
@@ -1283,13 +1347,14 @@ static void ring_begin(uint32_t base, uint32_t ant) {
     g_comb_on = g_comb_want && g_rr_fast && g_dsp_state == DSP_RUNS;
     g_comb_tlm = 0u;
     fpvos_comb_init(&g_comb, ant);
-    REG32(L1C_RXDFE_DUMP_CTL) = IQ_RING_GO(g_comb_on ? 3u : 1u << ant);
+    if (!l1c_lite_on()) REG32(L1C_RXDFE_DUMP_CTL) = IQ_RING_GO(g_comb_on ? 3u : 1u << ant);
 }
 
+__attribute__((noinline, minsize))
 static uint32_t capture_iq_block(uint32_t ant_mask, uint32_t want_bytes) {
     uint32_t base = get_live_dump_base();
     iq_ring_prepare(base);
-    REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = IQ_RING_GO(ant_mask & 0xfu);
+    if (!l1c_lite_on()) REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = IQ_RING_GO(ant_mask & 0xfu);
 
     uint32_t got = 0u, t0 = XTASK_GET_TICK();
     while (XTASK_GET_TICK() - t0 < 400u) {
@@ -1305,6 +1370,7 @@ static uint32_t capture_iq_block(uint32_t ant_mask, uint32_t want_bytes) {
     return (got >= want_bytes) ? want_bytes : (got & ~3u);
 }
 
+__attribute__((noinline, minsize))
 static int usb_send_all(void *dev, const uint8_t *src, uint32_t len) {
     uint32_t sent = 0u, retries = 0u;
     while (sent < len) {
@@ -1322,6 +1388,7 @@ static int usb_send_all(void *dev, const uint8_t *src, uint32_t len) {
     return 0;
 }
 
+__attribute__((noinline, minsize))
 static int usb_recv_all(void *dev, uint8_t *dst, uint32_t len) {
     uint32_t got = 0u, retries = 0u;
     while (got < len) {
@@ -1339,6 +1406,7 @@ static int usb_recv_all(void *dev, uint8_t *dst, uint32_t len) {
     return 0;
 }
 
+__attribute__((noinline, minsize))
 static void send_rsp(void *dev, uint32_t cmd, uint32_t status,
                      const void *payload, uint32_t len) {
     struct fpvs_rsp hdr = { FPVS_MAGIC, cmd, status, len };

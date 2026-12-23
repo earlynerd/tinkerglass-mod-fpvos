@@ -59,6 +59,11 @@ jobs:
           /tmp/fpvos_rx_gain_test
           cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_rxdfe_test.c -o /tmp/fpvos_rxdfe_test
           /tmp/fpvos_rxdfe_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude -Igen \
+            service/ar8030_dsp_rx.c service/ar8030_tx.c service/ar8030_ldpc.c service/ar8030_osd.c \
+            service/open8030_mac.c service/open8030_dev.c test/fpvos_l1c_lite_test.c \
+            -lm -o /tmp/fpvos_l1c_lite_test
+          /tmp/fpvos_l1c_lite_test
           cc -std=c11 -Wall -Wextra -Werror -Iinclude -Igen -Itinkerglass/device/sdk \
             service/fpvos_session.c service/s2_loader.c test/fpvos_session_test.c -lm -lpthread -o /tmp/fpvos_session_test
           /tmp/fpvos_session_test

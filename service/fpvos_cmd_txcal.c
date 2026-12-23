@@ -374,6 +374,9 @@ int cmd_tx_cal(int argc, char **argv) {
     uint8_t tx_gain = AR8030_S2_TX_GAIN_SAFE_MIN;
     uint32_t ant_rx = 3u, n_frames = 48u;
     int32_t latency = AR8030_S2_RFC_START_LATENCY_TICKS;
+    const char *lite_env = getenv("FPVOS_L1C_LITE");
+    int l1c_lite = (lite_env && atoi(lite_env) != 0);
+    int lat_explicit = 0;
     const char *assets_dir = NULL, *save_prefix = NULL;
     ar8030_s2_rfc_tx_fe_opts fe;
     memset(&fe, 0, sizeof fe);
@@ -469,6 +472,9 @@ int cmd_tx_cal(int argc, char **argv) {
             if (v >= 16 && v <= 256) n_frames = (uint32_t)v;
         } else if (!strncmp(argv[i], "--latency=", 10)) {
             latency = (int32_t)strtol(argv[i] + 10, NULL, 0);
+            lat_explicit = 1;
+        } else if (!strcmp(argv[i], "--l1c-lite")) {
+            l1c_lite = 1;
         } else if (!strncmp(argv[i], "--assets=", 9)) {
             assets_dir = argv[i] + 9;
         } else if (!strncmp(argv[i], "--wave=", 7)) {
@@ -490,22 +496,27 @@ int cmd_tx_cal(int argc, char **argv) {
     if (n_shots < 1) n_shots = 1;
     if (n_shots > TXCAL_MAX_SHOTS) n_shots = TXCAL_MAX_SHOTS;
 
+    if (l1c_lite && !lat_explicit) latency = (int32_t)TG_S2DSP_L1C_LITE_RFC_LATENCY_TICKS;
+
     size_t ap_len = 0, l1c_len = 0;
     uint8_t *ap_hook  = load_asset_file("fpvos_ap_hook.bin", 24576u, &ap_len);
-    uint8_t *l1c_hook = load_asset_file("fpvos_l1c_hook.bin", 4096u, &l1c_len);
+    uint8_t *l1c_hook = load_asset_file(l1c_lite ? "fpvos_l1c_standalone.bin" : "fpvos_l1c_hook.bin",
+                                        l1c_lite ? 65536u : 4096u, &l1c_len);
     if (!ap_hook || !l1c_hook) {
         free(ap_hook);
         free(l1c_hook);
         return 1;
     }
     s2_load_plan plan = {
-        .ap_hook         = ap_hook,
-        .ap_hook_len     = ap_len,
-        .l1c_hook        = l1c_hook,
-        .l1c_hook_len    = l1c_len,
-        .dsp_payload     = NULL,
-        .dsp_payload_len = 0u,
-        .widen_5g_band   = 1,
+        .ap_hook            = ap_hook,
+        .ap_hook_len        = ap_len,
+        .l1c_hook           = l1c_lite ? NULL : l1c_hook,
+        .l1c_hook_len       = l1c_lite ? 0u : l1c_len,
+        .l1c_standalone     = l1c_lite ? l1c_hook : NULL,
+        .l1c_standalone_len = l1c_lite ? l1c_len : 0u,
+        .dsp_payload        = NULL,
+        .dsp_payload_len    = 0u,
+        .widen_5g_band      = l1c_lite ? 0 : 1,
     };
 
     int rc = 1;

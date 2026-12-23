@@ -38,6 +38,8 @@ typedef struct {
     size_t         ap_hook_len;
     const uint8_t *l1c_hook;          /* optional L1C M7 volatile hook @ 0x73069000 (NULL to skip) */
     size_t         l1c_hook_len;
+    const uint8_t *l1c_standalone;    /* optional standalone L1C firmware @ 0x71000000 (no stock l1c/cp/dsp) */
+    size_t         l1c_standalone_len;
     const uint8_t *dsp_payload;       /* optional CEVA-XC DSP PMEM/DMEM payload (NULL to skip) */
     size_t         dsp_payload_len;
     uint32_t       dsp_rec_type;      /* S2_DSP_REC_PMEM or S2_DSP_REC_DMEM */
