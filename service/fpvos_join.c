@@ -1221,7 +1221,12 @@ static void *join_ctl_worker(void *arg) {
 /* --rxdfe-report: the receiver's DC removal and IQ correction as the stock L1C set them last. Only reads. The search stays
  * held after the stream, so this is what the stream ran with. Stops at the first failed read: the radio waits for us. */
 static void join_rxdfe_report(void) {
-    uint32_t idx[2], st[7], dcw, cal[FPVOS_RXDFE_CAL_WORDS];
+    uint32_t idx[2], st[7], dcw, cal[FPVOS_RXDFE_CAL_WORDS], snap[8];
+    if (s2_bridge_read_shm((uint32_t)TG_S2DSP_L1C_CTRL_BASE + 0xc0u, snap, sizeof snap, 1000) == 0 &&
+        (snap[0] | snap[1] | snap[2] | snap[3])) {
+        printf("join: rxdfe live snap: w39=[%08x %08x %08x %08x] ring=[%08x %08x %08x %08x]\n",
+               snap[0], snap[1], snap[2], snap[3], snap[4], snap[5], snap[6], snap[7]);
+    }
     if (s2_bridge_read_shm((uint32_t)TG_S2DSP_L1C_RXDFE_IDX_AXI, idx, sizeof idx, 1000) != 0) goto fail;
     for (uint32_t p = 0u; p < 4u; p++) {
         uint32_t d[FPVOS_RXDFE_DESC_WORDS];

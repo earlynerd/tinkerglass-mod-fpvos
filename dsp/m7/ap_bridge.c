@@ -25,6 +25,7 @@
 #include "../../include/fpvos_combine.h"
 #include "../../include/fpvos_reply_loop.h"
 #include "../../include/fpvos_rx_gain.h"
+#include "../../include/fpvos_rxdfe.h"
 #include "../../include/fpvos_search.h"
 #include "../../include/fpvos_track.h"
 #include "../../include/fpvos_tx_sched.h"
@@ -255,6 +256,39 @@ static void search_hold(void) {
     }
 }
 
+/* Align all 4 Band-2 (5.8 GHz) RXDFE paths to mode 2 so multi-antenna RXDFE packing
+ * produces clean, zero-skew 8 B/sample records (same delay: [c0,c1,c2,c3] -> [0,c0,c1,c2+c3]).
+ * Must run BEFORE search_hold() and let 2 unheld windows close so L1C prepares new windows with mode 2. */
+#define L1C_CAL_MODE(a)   ((uint32_t)TG_S2DSP_L1C_RXDFE_CAL_TABLE_AXI + 2u * 0x70u + (a) * 0x1cu)
+#define L1C_CAL_RESULT(a) ((uint32_t)TG_S2DSP_L1C_IQ_CAL_SHM + 2u * 0x120u + (a) * 0x24u)
+__attribute__((noinline, minsize))
+static uint32_t cal_align(void) {
+    uint32_t changed = 0u;
+    for (uint32_t i = 0u; i < 4u; i++) {
+        const uint32_t e = REG32(L1C_CAL_MODE(i));
+        if ((e & 0xffffu) || ((e >> 16) & 0xffu) != 3u) continue;
+        const uint32_t w1 = REG32(L1C_CAL_MODE(i) + 4u), w2 = REG32(L1C_CAL_MODE(i) + 8u);
+        const int32_t c0 = (int16_t)(w1 & 0xffffu), c1 = (int16_t)(w1 >> 16),
+                      c2 = (int16_t)(w2 & 0xffffu), c3 = (int16_t)(w2 >> 16);
+        const int32_t t3 = c2 + c3;
+        if (t3 > 511 || t3 < -512) continue;
+        const uint32_t r = L1C_CAL_RESULT(i);
+        if ((REG32(r + 0x90u) & 0xffu) == 3u && REG32(r + 0xb0u)) {
+            REG32(r + 0x90u) = (REG32(r + 0x90u) & ~0xffu) | 2u;
+            REG32(r + 0x94u) = 0u;
+            REG32(r + 0x98u) = (uint32_t)c0;
+            REG32(r + 0x9cu) = (uint32_t)c1;
+            REG32(r + 0xa0u) = (uint32_t)t3;
+        }
+        REG32(L1C_CAL_MODE(i) + 4u) = (uint32_t)c0 << 16;
+        REG32(L1C_CAL_MODE(i) + 8u) = ((uint32_t)c1 & 0xffffu) | ((uint32_t)t3 << 16);
+        REG32(L1C_CAL_MODE(i)) = (e & ~0xff0000u) | (2u << 16);
+        changed = 1u;
+    }
+    if (changed) __asm__ volatile("dsb sy" ::: "memory");
+    return changed;
+}
+
 __attribute__((noinline, minsize))
 static uint32_t tune_5g(uint32_t nf, uint32_t bw_arg, uint32_t *out_ms) {
     uint32_t bw = bw_arg & 0xffu;
@@ -263,11 +297,12 @@ static uint32_t tune_5g(uint32_t nf, uint32_t bw_arg, uint32_t *out_ms) {
     search_release();
     REG32(L1C_CTRL_BASE + 8u) = 0u; /* release L1C scan-lock while retuning */
     REG32(L1C_CTRL_BASE + 0x90u) = 0u; /* the stock rate, until the stream sees the search held again */
-    REG32(L1C_CTRL_BASE + 0x94u) = 0u; /* 16-bit dump until 4-ant mode is armed */
     __asm__ volatile("dsb sy\n\t" ::: "memory");
+    uint32_t win_old = cal_align() ? 2u : 0u;
     if (REG32(L1C_RX_COUNT) == L1C_RX_COUNT_STOCK) {
         REG32(L1C_RX_COUNT) = L1C_RX_COUNT_ALL;
         __asm__ volatile("dsb sy\n\t" ::: "memory");
+        win_old = 2u;
     }
 
     uint32_t bw_hi = (bw == 4u || bw == 5u) ? (bw << 16) : (REG32(G3_SCAN_SLOT0_A) & 0xffff0000u);
@@ -295,16 +330,18 @@ static uint32_t tune_5g(uint32_t nf, uint32_t bw_arg, uint32_t *out_ms) {
         REG32(L1C_CTRL_BASE + 8u) = nf;
         __asm__ volatile("dsb sy\n\t" ::: "memory");
         VTASK_DELAY(35u); /* wait for RFIC PLL/AGC unmute */
-        if (do_hold) {
-            /* Wait until RXDFE_TICKS(0) advances 3 consecutive ms (inside an active RX window) */
-            uint32_t last_t = REG32(RXDFE_TICKS(0u)), run = 0u;
-            for (uint32_t w = 0u; w < 150u && run < 3u; w++) {
+        if (win_old || do_hold) {
+            /* Wait for 2 unheld windows to close after cal_align()/RX_COUNT change (RXDFE_TICKS(0)
+             * standing still >= 3 ms) and 3 consecutive active ms before holding. */
+            uint32_t last_t = REG32(RXDFE_TICKS(0u)), still = 0u, run = 0u;
+            uint32_t lim = win_old ? 400u : 150u;
+            for (uint32_t w = 0u; w < lim && (win_old || run < 3u); w++) {
                 VTASK_DELAY(1u);
                 uint32_t t = REG32(RXDFE_TICKS(0u));
-                if (t != last_t) { run++; last_t = t; }
-                else run = 0u;
+                if (t != last_t) { run++; still = 0u; last_t = t; }
+                else { run = 0u; if (++still == 3u && win_old) win_old--; }
             }
-            if (run >= 3u) search_hold();
+            if (do_hold && run >= 3u) search_hold();
         }
     }
     if (out_ms) *out_ms = ms;
@@ -593,6 +630,7 @@ static void rxgain_apply(void) {
 /* Once a frame. The stock L1C now and then writes its own gain back, without a trace in RXGAIN_WORD. Written only between two
  * bursts, as far as they are known: within one the channel would no longer be the one its header told. */
 __attribute__((noinline, minsize))
+__attribute__((noinline, minsize))
 static void rxgain_keep(void) {
     /* The reading is of the ms after the block at hand. Switching the receivers on again after our reply reads 62 dB whatever the
      * gain: such a ms does not count. */
@@ -742,6 +780,7 @@ static uint32_t g_dsp_state, g_dsp_boot, g_dsp_boot_ticks, g_dsp_jobs, g_dsp_lat
 /* ---- Replies ----
  * Made here, up to two ahead: the message by fpvos_reply_loop.h, then each symbol as a DSP job of its own, about 12 us, so that
  * a block that comes in between waits no longer than that. */
+__attribute__((noinline, minsize))
 __attribute__((noinline, minsize))
 static uint32_t reply_begin(void) {
     struct fpvos_sched *sc = SCHED;
@@ -1301,46 +1340,30 @@ static void iq_ring_prepare(uint32_t base) {
     __asm__ volatile("dsb sy\n\t" ::: "memory");
 }
 
-/* Align all 4 Band-2 (5.8 GHz) RXDFE paths to mode 2 so multi-antenna RXDFE packing
- * produces clean, zero-skew 8 B/sample records (same delay: [c0,c1,c2,c3] -> [0,c0,c1,c2+c3]). */
-#define L1C_CAL_MODE(a)   ((uint32_t)TG_S2DSP_L1C_RXDFE_CAL_TABLE_AXI + 2u * 0x70u + (a) * 0x1cu)
-#define L1C_CAL_RESULT(a) ((uint32_t)TG_S2DSP_L1C_IQ_CAL_SHM + 2u * 0x120u + (a) * 0x24u)
+/* Live RXDFE w39 + ring head snapshot (8 words in unused L1C_CTRL_BASE+0xc0..0xdf) while IQ_RING_GO is active. */
+#define L1C_RXDFE_SNAP_SHM  (L1C_CTRL_BASE + 0xc0u)
+static uint32_t g_snap_cnt;
+
 __attribute__((noinline, minsize))
-static uint32_t cal_align(void) {
-    uint32_t changed = 0u;
-    for (uint32_t i = 0u; i < 4u; i++) {
-        const uint32_t e = REG32(L1C_CAL_MODE(i));
-        if ((e & 0xffffu) || ((e >> 16) & 0xffu) != 3u) continue;
-        const uint32_t w1 = REG32(L1C_CAL_MODE(i) + 4u), w2 = REG32(L1C_CAL_MODE(i) + 8u);
-        const int32_t c0 = (int16_t)(w1 & 0xffffu), c1 = (int16_t)(w1 >> 16),
-                      c2 = (int16_t)(w2 & 0xffffu), c3 = (int16_t)(w2 >> 16);
-        const int32_t t3 = c2 + c3;
-        if (t3 > 511 || t3 < -512) continue;
-        const uint32_t r = L1C_CAL_RESULT(i);
-        if ((REG32(r + 0x90u) & 0xffu) == 3u && REG32(r + 0xb0u)) {
-            REG32(r + 0x90u) = (REG32(r + 0x90u) & ~0xffu) | 2u;
-            REG32(r + 0x94u) = 0u;
-            REG32(r + 0x98u) = (uint32_t)c0;
-            REG32(r + 0x9cu) = (uint32_t)c1;
-            REG32(r + 0xa0u) = (uint32_t)t3;
-        }
-        REG32(L1C_CAL_MODE(i) + 4u) = (uint32_t)c0 << 16;
-        REG32(L1C_CAL_MODE(i) + 8u) = ((uint32_t)c1 & 0xffffu) | ((uint32_t)t3 << 16);
-        REG32(L1C_CAL_MODE(i)) = (e & ~0xff0000u) | (2u << 16);
-        changed = 1u;
+static void rxdfe_snap(uint32_t blk_addr) {
+    volatile uint32_t *out = (volatile uint32_t *)(uintptr_t)L1C_RXDFE_SNAP_SHM;
+    uint32_t idx0 = REG32(TG_S2DSP_L1C_RXDFE_IDX_AXI), idx1 = REG32(TG_S2DSP_L1C_RXDFE_IDX_AXI + 4u);
+    for (uint32_t p = 0u; p < 4u; p++) {
+        uint32_t next = ((p < 2u ? idx0 : idx1) >> ((p & 1u) * 16u)) & 0xffffu;
+        out[p] = REG32((uint32_t)TG_S2DSP_L1C_RXDFE_DESC_AXI + fpvos_rxdfe_last_off(p, next) + 39u * 4u);
     }
-    if (changed) __asm__ volatile("dsb sy" ::: "memory");
-    return changed;
+    for (uint32_t i = 0u; i < 4u; i++) out[4u + i] = REG32(blk_addr + 4u * i);
+    __asm__ volatile("dsb sy" ::: "memory");
 }
 
 /* The dump ring from its start, one antenna, two (16-bit), or four (4x8-bit) if wanted and DSP runs */
 __attribute__((noinline, minsize))
 static void ring_begin(uint32_t base, uint32_t ant) {
-    g_comb_on = (g_rr_fast && g_dsp_state == DSP_RUNS) ? g_comb_want : 0u;
-    if (g_comb_on && cal_align()) VTASK_DELAY(4u);
     iq_ring_prepare(base);
     for (uint32_t i = 0u; i < RING_BLOCKS_MAX; i++) g_rr_sf[i] = 0u;
     g_rr_rd = 0u;
+    g_snap_cnt = 0u;
+    g_comb_on = (g_rr_fast && g_dsp_state == DSP_RUNS) ? g_comb_want : 0u;
     g_comb_tlm = g_comb_tlm2 = 0u;
     fpvos_comb_init_n(&g_comb, g_comb_on == 2u ? 4u : 2u, ant);
     REG32(L1C_RXDFE_DUMP_CTL) = IQ_RING_GO(g_comb_on == 2u ? 0x0fu : g_comb_on ? 3u : 1u << ant);
@@ -1806,6 +1829,7 @@ static void fpvos_ap_task(void *arg) {
                             continue;
                         }
                     }
+                    if (g_rr_fast && ++g_snap_cnt == 16u) rxdfe_snap(best_base);
                     wire = ring_fill_slot(b0, b1, best_base, ant_sel, end_bb28, l1c, cal, ddc);
                     goto filled;
                 }
