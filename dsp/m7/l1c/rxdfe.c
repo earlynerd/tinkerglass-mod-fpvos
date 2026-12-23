@@ -372,9 +372,63 @@ static void rxdfe_poll(uint32_t done_out[4], uint32_t *dma_cursor)
     if (dma_cursor) *dma_cursor = S2_REG32(DUMP_DMA_BASE + 0x5cu);
 }
 
+/* Measure genuine 12-bit mean I^2+Q^2 across the most recent completed 1 ms block in
+ * IQ_RING_BASE (128 strided samples, ~1.5 us on 390 MHz CM7). Hardware RXDFE_POWER clamps to
+ * full-scale 0x007fe002 when ChFIR is bypassed; reading IQ_RING gives exact post-DCOC power. */
+static void rxdfe_measure_power(volatile uint32_t pwr_out[4])
+{
+    for (unsigned a = 0u; a < 4u; a++) pwr_out[a] = 0u;
+    if (g_rx_active_mask == 0u || g_rx_ring_len == 0u || g_rx_block_bytes < 1024u) return;
+
+    uint32_t cur = S2_REG32(DUMP_DMA_BASE + 0x5cu);
+    if (cur < g_rx_ring_base || cur >= g_rx_ring_base + g_rx_ring_len) return;
+
+    uint32_t pos = cur - g_rx_ring_base;
+    uint32_t off = (pos >= g_rx_block_bytes) ? (pos - g_rx_block_bytes)
+                                             : (g_rx_ring_len - (g_rx_block_bytes - pos));
+    off &= ~7u;
+    uint32_t stride = (g_rx_block_bytes / 128u) & ~7u;
+    if (stride < 8u) stride = 8u;
+
+    uint32_t n_active = 0u, slot_to_ant[2] = { 0u, 1u };
+    for (unsigned a = 0u; a < 4u; a++) {
+        if (g_rx_active_mask & (1u << a)) {
+            if (n_active < 2u) slot_to_ant[n_active] = a;
+            n_active++;
+        }
+    }
+
+    uint64_t sum[4] = { 0u, 0u, 0u, 0u };
+    if (n_active > 2u) {
+        for (uint32_t k = 0u; k < 128u; k++) {
+            const volatile int8_t *p = (const volatile int8_t *)(uintptr_t)(g_rx_ring_base + off);
+            sum[0] += fpvos_l1c_iq8_pwr_sample(p[0], p[1]);
+            sum[1] += fpvos_l1c_iq8_pwr_sample(p[2], p[3]);
+            sum[2] += fpvos_l1c_iq8_pwr_sample(p[4], p[5]);
+            sum[3] += fpvos_l1c_iq8_pwr_sample(p[6], p[7]);
+            off += stride;
+            if (off >= g_rx_ring_len) off -= g_rx_ring_len;
+        }
+        for (unsigned a = 0u; a < 4u; a++) {
+            if (g_rx_active_mask & (1u << a)) pwr_out[a] = fpvos_l1c_mean_power_iq8(sum[a]);
+        }
+    } else {
+        uint32_t a0 = slot_to_ant[0], a1 = (n_active >= 2u) ? slot_to_ant[1] : a0;
+        for (uint32_t k = 0u; k < 128u; k++) {
+            const volatile int16_t *p = (const volatile int16_t *)(uintptr_t)(g_rx_ring_base + off);
+            sum[a0] += fpvos_l1c_iq16_pwr_sample(p[0], p[1]);
+            if (n_active >= 2u) sum[a1] += fpvos_l1c_iq16_pwr_sample(p[2], p[3]);
+            off += stride;
+            if (off >= g_rx_ring_len) off -= g_rx_ring_len;
+        }
+        pwr_out[a0] = fpvos_l1c_mean_power_iq16(sum[a0]);
+        if (n_active >= 2u) pwr_out[a1] = fpvos_l1c_mean_power_iq16(sum[a1]);
+    }
+}
+
 /* Optional FIQ1 ring copy (0x73280000, 4 x 64 KiB) for non-ring callers such as `tx-cal`.
  * Deinterleaves one antenna from IQ_RING_BASE (8 B/sample 2-ant 16-bit) into FIQ_RING_BASE. */
-static void rxdfe_publish_fiq1(volatile uint32_t *l1c_shm)
+static void rxdfe_publish_fiq1(volatile uint32_t *l1c_shm, const volatile uint32_t rx_pwr[4])
 {
     if (l1c_shm[0] != FIQ_MAGIC_WORD || g_rx_active_mask == 0u || g_rx_block_bytes != 122880u) return;
     uint32_t cur = S2_REG32(DUMP_DMA_BASE + 0x5cu);
@@ -426,7 +480,7 @@ static void rxdfe_publish_fiq1(volatile uint32_t *l1c_shm)
     hdr[9]  = 0u;
     hdr[10] = 0u;
     hdr[11] = 0u;
-    for (uint32_t a = 0u; a < 4u; a++) hdr[12u + a] = S2_REG32(RXDFE_POWER_REG(a));
+    for (uint32_t a = 0u; a < 4u; a++) hdr[12u + a] = rx_pwr[a];
     S2_REG32(slot_base + FIQ_SEQ_TAIL_OFF) = next_seq;
     cm7_dsb();
     hdr[0] = next_seq;

@@ -37,7 +37,7 @@ static uint8_t  g_agc_ms[4];
 static uint8_t  g_agc_quiet[4];
 static uint32_t g_agc_peak[4];
 
-#define FPVOS_L1C_AGC_MAX_STEP 22u /* +1 dB floor for pre-lock AGC (never rail to -41 dB) */
+#define FPVOS_L1C_AGC_MAX_STEP 40u /* -35 dB floor for pre-lock AGC (genuine IQ_RING power) */
 
 static void clear_mbox(void)
 {
@@ -74,7 +74,7 @@ static void agc_on_1khz_tick(void)
     for (unsigned a = 0u; a < 4u; a++) {
         steps[a] = g_gain_idx[a];
         if (!(mask & (1u << a))) continue;
-        uint32_t pwr = fpvos_l1c_rx_power_norm(S2_REG32(RXDFE_POWER_REG(a)));
+        uint32_t pwr = g_mbox.rx_power[a];
         if (pwr > FPVOS_GAIN_CLIP) {
             uint32_t nxt = (uint32_t)steps[a] + 4u; /* fast -8 dB clip recovery */
             if (nxt > FPVOS_L1C_AGC_MAX_STEP) nxt = FPVOS_L1C_AGC_MAX_STEP;
@@ -379,8 +379,15 @@ int main(void)
             uint32_t cur_sf = (bb_timer_read() >> 20) & 0x3ffu;
             if (cur_sf != g_prev_sf) {
                 g_prev_sf = cur_sf;
+                uint32_t tx_touched = (g_tx_active || g_tx_seen_in_ms) ? 1u : 0u;
+                if (tx_touched) {
+                    for (unsigned a = 0u; a < 4u; a++) g_mbox.rx_power[a] = 0u;
+                    g_tx_seen_in_ms = g_tx_active ? 1u : 0u;
+                } else if (g_mbox.state == FPVOS_L1C_STATE_RUNNING) {
+                    rxdfe_measure_power(g_mbox.rx_power);
+                }
                 tx_on_1khz_tick(&g_mbox);
-                if (g_mbox.state == FPVOS_L1C_STATE_RUNNING) agc_on_1khz_tick();
+                if (g_mbox.state == FPVOS_L1C_STATE_RUNNING && !tx_touched) agc_on_1khz_tick();
             }
             tx_poll_completion(&g_mbox);
         }
@@ -409,7 +416,7 @@ int main(void)
             }
 
             /* Optional FIQ1 ring publisher for non-ring bench commands (`tx-cal`). */
-            if (shm[0] == FIQ_MAGIC_WORD) rxdfe_publish_fiq1(shm);
+            if (shm[0] == FIQ_MAGIC_WORD) rxdfe_publish_fiq1(shm, g_mbox.rx_power);
 
             /* 4. Timed TDD TX bursts (one-shot RFC1 or autonomous fpvos_sched). */
             tx_poll_oneshot(&g_mbox);

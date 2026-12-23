@@ -59,6 +59,7 @@ static uint32_t g_txdfe_sts_ring[TXDFE_RING_SLOTS][TXDFE_STS_WORDS];
 
 static uint32_t g_txdfe_widx;
 static uint32_t g_tx_active;
+static uint32_t g_tx_seen_in_ms;
 static uint32_t g_tx_end_lin;
 static uint32_t g_tx_slot;
 static uint32_t g_tx_from_sched;
@@ -346,6 +347,7 @@ static void tx_poll_oneshot(volatile struct fpvos_l1c_mbox *mb)
         g_tx_end_lin       = end_lin;
         g_tx_from_sched    = 0u;
         g_tx_active        = 1u;
+        g_tx_seen_in_ms    = 1u;
     }
     cm7_dsb();
 }
@@ -461,6 +463,7 @@ static void tx_poll_sched(volatile struct fpvos_l1c_mbox *mb)
         g_tx_slot          = k;
         g_tx_from_sched    = 1u;
         g_tx_active        = 1u;
+        g_tx_seen_in_ms    = 1u;
     } else {
         sc->done++;
         mb->tx_done++;

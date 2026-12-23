@@ -121,11 +121,13 @@ struct fpvos_l1c_mbox {
     uint32_t dcoc_after_rms;   /* +0xa4: post-cal packed 4x uint8 |DC_I|+|DC_Q| */
     uint32_t ring_base;        /* +0xa8: active IQ_RING_BASE (default 0x732f0000) */
     uint32_t ring_len;         /* +0xac: active IQ ring bytes */
+    uint32_t rx_power[4];      /* +0xb0..+0xbf: mean 12-bit I^2+Q^2 from IQ_RING (0 during TX ms) */
 };
 
-_Static_assert(offsetof(struct fpvos_l1c_mbox, req_seq) == 0x10u, "req_seq offset");
-_Static_assert(offsetof(struct fpvos_l1c_mbox, rsp_seq) == 0x24u, "rsp_seq offset");
-_Static_assert(offsetof(struct fpvos_l1c_mbox, cur_nf)  == 0x30u, "cur_nf offset");
+_Static_assert(offsetof(struct fpvos_l1c_mbox, req_seq)  == 0x10u, "req_seq offset");
+_Static_assert(offsetof(struct fpvos_l1c_mbox, rsp_seq)  == 0x24u, "rsp_seq offset");
+_Static_assert(offsetof(struct fpvos_l1c_mbox, cur_nf)   == 0x30u, "cur_nf offset");
+_Static_assert(offsetof(struct fpvos_l1c_mbox, rx_power) == 0xb0u, "rx_power offset");
 _Static_assert(sizeof(struct fpvos_l1c_mbox) <= 0x100u, "mailbox fits 256 B DTCM header");
 
 /* ---- Pure freestanding Band 4 PLL, RF table, gain, RXDFE, and TX safety helpers ---- */
@@ -410,10 +412,29 @@ static inline uint32_t fpvos_l1c_sched_pipe_lead(uint32_t lat_total) {
     return lat_total;
 }
 
-/* Standalone L1C's RXDFE descriptor reads RXDFE_POWER 12 dB (16x) below stock 0x0404's
- * 12-bit I^2+Q^2 scale (full scale 8.4M). Shift left by 4 with saturation for fpvos_rx_gain. */
-static inline uint32_t fpvos_l1c_rx_power_norm(uint32_t raw_pwr) {
-    return (raw_pwr >= 0x00ffffffu) ? 0x0ffffff0u : (raw_pwr << 4);
+/* 12-bit full-scale mean I^2+Q^2 ceiling (2047^2 + 2047^2 = 8,380,418 = 69.2 dB) matching
+ * fpvos_rx_gain.h. Pure freestanding helpers (128-sample >> 7 shift, no 64-bit division). */
+#define FPVOS_L1C_RX_POWER_MAX 0x007fe002u
+
+static inline uint32_t fpvos_l1c_iq16_pwr_sample(int16_t i, int16_t q) {
+    int32_t ii = (int32_t)i, qq = (int32_t)q;
+    return (uint32_t)(ii * ii + qq * qq);
+}
+
+static inline uint32_t fpvos_l1c_iq8_pwr_sample(int8_t i, int8_t q) {
+    int32_t ii = (int32_t)i, qq = (int32_t)q;
+    return (uint32_t)(ii * ii + qq * qq);
+}
+
+static inline uint32_t fpvos_l1c_mean_power_iq16(uint64_t sum128) {
+    uint64_t mean = sum128 >> 7;
+    return (mean >= FPVOS_L1C_RX_POWER_MAX) ? FPVOS_L1C_RX_POWER_MAX : (uint32_t)mean;
+}
+
+static inline uint32_t fpvos_l1c_mean_power_iq8(uint64_t sum128) {
+    /* 8-bit IQ is 12-bit >> 4, so power scales by << 8; (sum128 << 8) >> 7 == sum128 << 1. */
+    uint64_t mean = sum128 << 1;
+    return (mean >= FPVOS_L1C_RX_POWER_MAX) ? FPVOS_L1C_RX_POWER_MAX : (uint32_t)mean;
 }
 
 /* 64-tap raised-cosine TX burst ramp taper (11-bit unsigned, 0x7ff down to 0x000) for

@@ -217,10 +217,20 @@ static void test_txdfe_flush_rfc_and_safety(void) {
     /* Truncating TX-off tail must fail L1C's own safety check */
     CHECK(fpvos_l1c_tx_safety_check(prog.spi_words, 6u, prog.desc_count, b_ticks) == 0);
 
-    /* Standalone RXDFE_POWER normalization (12 dB / 16x alignment + saturation) */
-    CHECK(fpvos_l1c_rx_power_norm(0u) == 0u);
-    CHECK(fpvos_l1c_rx_power_norm(0xc892u) == (0xc892u << 4));
-    CHECK(fpvos_l1c_rx_power_norm(0x01000000u) == 0x0ffffff0u);
+    /* Standalone IQ_RING 12-bit mean I^2+Q^2 power helpers (16-bit & 8-bit modes + saturation) */
+    CHECK(offsetof(struct fpvos_l1c_mbox, rx_power) == 0xb0u);
+    CHECK(sizeof(struct fpvos_l1c_mbox) <= 0x100u);
+    CHECK(fpvos_l1c_iq16_pwr_sample(0, 0) == 0u);
+    CHECK(fpvos_l1c_iq16_pwr_sample(2047, 2047) == 8380418u);
+    CHECK(fpvos_l1c_iq16_pwr_sample(-2047, 2047) == 8380418u);
+    CHECK(fpvos_l1c_iq16_pwr_sample(38, 0) == 1444u);
+    CHECK(fpvos_l1c_mean_power_iq16(0u) == 0u);
+    CHECK(fpvos_l1c_mean_power_iq16(128ull * fpvos_l1c_iq16_pwr_sample(2047, 2047)) == 8380418u);
+    CHECK(fpvos_l1c_mean_power_iq16(128ull * fpvos_l1c_iq16_pwr_sample(38, 0)) == 1444u);
+    CHECK(fpvos_l1c_mean_power_iq16(128ull * fpvos_l1c_iq16_pwr_sample(4000, 4000)) == FPVOS_L1C_RX_POWER_MAX);
+    CHECK(fpvos_l1c_mean_power_iq8(0u) == 0u);
+    CHECK(fpvos_l1c_mean_power_iq8(128ull * fpvos_l1c_iq8_pwr_sample(127, 127)) == 8258048u);
+    CHECK(fpvos_l1c_mean_power_iq8(128ull * fpvos_l1c_iq8_pwr_sample(-128, -128)) == FPVOS_L1C_RX_POWER_MAX);
 
     /* TXDFE2 64-tap raised-cosine ramp LUT: monotonic 0x7ff -> 0x000, symmetric */
     CHECK(fpvos_l1c_tx_ramp_tap(0u) == 0x7ffu);

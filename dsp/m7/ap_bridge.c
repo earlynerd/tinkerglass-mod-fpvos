@@ -355,12 +355,13 @@ static uint32_t tune_5g(uint32_t nf, uint32_t bw_arg, uint32_t *out_ms) {
 __attribute__((noinline, minsize))
 static void fill_rx_stats(uint32_t out[12], uint32_t second_word) {
     int lite = l1c_lite_on();
-    out[0]  = lite ? ((volatile struct fpvos_l1c_mbox *)(uintptr_t)TG_S2DSP_L1C_DTCM_GLOBAL)->cur_nf : REG32(L1C_RF_CUR_NF);
+    const volatile struct fpvos_l1c_mbox *mb =
+        (const volatile struct fpvos_l1c_mbox *)(uintptr_t)TG_S2DSP_L1C_DTCM_GLOBAL;
+    out[0]  = lite ? mb->cur_nf : REG32(L1C_RF_CUR_NF);
     out[1]  = second_word;
-    out[2]  = REG32(RXDFE_POWER(0u));
-    out[3]  = REG32(RXDFE_POWER(1u));
-    out[4]  = REG32(RXDFE_POWER(2u));
-    out[5]  = REG32(RXDFE_POWER(3u));
+    for (uint32_t i = 0u; i < 4u; i++) {
+        out[2u + i] = lite ? mb->rx_power[i] : REG32(RXDFE_POWER(i));
+    }
     out[6]  = REG32(RXDFE_TICKS(0u));
     out[7]  = REG32(RXDFE_TICKS(1u));
     out[8]  = REG32(RXDFE_TICKS(2u));
@@ -670,9 +671,10 @@ static void rxgain_keep(void) {
     const uint32_t ours = g_rr_fast && SCHED->enable == FPVOS_SCHED_MAGIC &&
                           !fpvos_sched_clear(mid, SCHED->next_tx, SCHED->period_q8, SCHED->burst_ticks, RXGAIN_OURS);
     const int lite = l1c_lite_on();
+    const volatile struct fpvos_l1c_mbox *mb =
+        (const volatile struct fpvos_l1c_mbox *)(uintptr_t)TG_S2DSP_L1C_DTCM_GLOBAL;
     for (uint32_t a = 0u; g_rxg_fix == RXGAIN_AUTO && g_rxg_on && a < 2u; a++) {
-        uint32_t pwr = ours ? 0u : REG32(RXDFE_POWER(a));
-        if (lite && pwr) pwr = fpvos_l1c_rx_power_norm(pwr);
+        uint32_t pwr = ours ? 0u : (lite ? mb->rx_power[a] : REG32(RXDFE_POWER(a)));
         if (fpvos_rx_gain_ms(&g_rxg[a], pwr)) g_rxg_due = 1u;
     }
     if (g_rxg_on && ++g_rxg_n % RXGAIN_EVERY == 0u) g_rxg_due = 1u;
@@ -1100,8 +1102,11 @@ static uint32_t ring_fill_slot(uint32_t b0, uint32_t b1, uint32_t src, uint32_t 
     h[5] = IQ_RING_BASE;
     h[6] = ant;
     h[7] = RING_BLOCK / 2u;
+    const int lite = l1c_lite_on();
+    const volatile struct fpvos_l1c_mbox *mb =
+        (const volatile struct fpvos_l1c_mbox *)(uintptr_t)TG_S2DSP_L1C_DTCM_GLOBAL;
     for (uint32_t i = 0u; i < 4u; i++) {
-        h[12u + i] = REG32(RXDFE_POWER(i));
+        h[12u + i] = lite ? mb->rx_power[i] : REG32(RXDFE_POWER(i));
     }
     h[8] = g_rr_ptr;
     h[9] = g_rr_bb;
