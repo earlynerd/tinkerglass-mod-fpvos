@@ -818,9 +818,8 @@ Q4_BYTES = Q4_VECS * 64         # 5,632 B per antenna in X8 scratch during OP_GA
 COMB4_PAIRS = ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3))
 
 
-def emit_sub_sum16(a: ca.CevaAsm, label: str = "sub_sum16") -> None:
-    """a5 = sum of 16 uint32 words at (r1)+."""
-    a.label(label)
+def emit_sum16_inline(a: ca.CevaAsm, label: str) -> None:
+    """Inline leaf helper (0 nested calls): a5 = sum of 16 uint32 words at (r1)+."""
     a.mov32_d(0, 5)
     repeat(a, 16, f"{label}_end")
     a.ldw(1, 2, post_inc=True)
@@ -828,8 +827,6 @@ def emit_sub_sum16(a: ca.CevaAsm, label: str = "sub_sum16") -> None:
     a.label(f"{label}_end")
     a.add(5, 2, 5)
     a.nop(4)
-    a.ret()
-    a.nop(2)
 
 
 def emit_sub_unpack4_q(a: ca.CevaAsm, label: str = "sub_unpack4_q") -> None:
@@ -945,14 +942,11 @@ def emit_sub_seen_clip_mean1(a: ca.CevaAsm, label: str = "sub_seen_clip_mean1") 
     a.nop(2)
     a.mov32_r(SUMS, 1)
     a.nop(3)
-    a.call_label("sub_sum16")
-    a.nop(2)
+    emit_sum16_inline(a, f"{label}_si")
     a.stw(5, 5, post_inc=True)
-    a.call_label("sub_sum16")
-    a.nop(2)
+    emit_sum16_inline(a, f"{label}_sq")
     a.stw(5, 5, post_inc=True)
-    a.call_label("sub_sum16")
-    a.nop(2)
+    emit_sum16_inline(a, f"{label}_sc")
     a.shift(5, -16, 6, logical=True)
     a.mov32_d(0xFFFF, 7)
     a.nop(4)
@@ -1003,8 +997,7 @@ def emit_sub_pow1(a: ca.CevaAsm, label: str = "sub_pow1") -> None:
     a.nop(3)
     a.vstdw("vi8", 1)
     a.nop(2)
-    a.call_label("sub_sum16")
-    a.nop(2)
+    emit_sum16_inline(a, f"{label}_s")
     a.stw(5, 5, post_inc=True)
     a.nop(2)
     a.ret()
@@ -1045,20 +1038,23 @@ def emit_sub_cross1(a: ca.CevaAsm, label: str = "sub_cross1") -> None:
     a.nop(2)
     a.mov32_r(SUMS, 1)
     a.nop(3)
-    a.call_label("sub_sum16")
-    a.nop(2)
+    emit_sum16_inline(a, f"{label}_sr")
     a.stw(5, 5, post_inc=True)
-    a.call_label("sub_sum16")
-    a.nop(2)
+    emit_sum16_inline(a, f"{label}_si")
     a.stw(5, 5, post_inc=True)
     a.nop(2)
     a.ret()
     a.nop(2)
 
 
-def emit_sub_measure4_q(a: ca.CevaAsm, label: str = "sub_measure4_q") -> None:
-    """Measure one quarter of 4x8-bit packed RAW (at FFT_IN) -> 29 words at (FFT_OUT)."""
-    a.label(label)
+def emit_measure4(a: ca.CevaAsm) -> None:
+    """4-antenna 8-bit covariance, DC sums, and clip counts to COV (4 x 29 words): fpvos_comb_measure4().
+    Runs inline inside op_gather4 (depth 0) and calls only leaf subroutines (depth 1 -> hardware lr safe)."""
+    q_raw = RING_BLOCK // PARTS
+    for cell, val in ((FFT_IN, RAW), (FFT_OUT, COV), (FFT_LEFT, PARTS)):
+        a.mov32_d(val, 0)
+        store(a, 0, cell)
+    a.label("gather4_q")
     load(a, FFT_IN, 0)
     a.nop(1)
     a.mov_d_to_r(0, 0)
@@ -1115,26 +1111,50 @@ def emit_sub_measure4_q(a: ca.CevaAsm, label: str = "sub_measure4_q") -> None:
         a.nop(3)
         a.call_label("sub_cross1")
         a.nop(2)
-    a.ret()
+    for cell, step in ((FFT_IN, q_raw), (FFT_OUT, COV4_BYTES)):
+        load(a, cell, 2)
+        a.mov32_d(step, 3)
+        a.nop(5)
+        a.add(2, 3, 2)
+        a.nop(5)
+        store(a, 2, cell)
+    load(a, FFT_LEFT, 2)
+    a.nop(1)
+    a.sub_imm(2, 1, 2)
+    a.nop(5)
+    store(a, 2, FFT_LEFT)
+    a.cmp_eq_zero(2, pr=0)
+    a.nop(3)
+    a.br("gather4_done", cc="pr0")
+    a.nop(2)
+    jump(a, "gather4_q")
+    a.label("gather4_done")
     a.nop(2)
 
 
-def emit_measure4(a: ca.CevaAsm) -> None:
-    """4-antenna 8-bit covariance, DC sums, and clip counts to COV (4 x 29 words): fpvos_comb_measure4()."""
-    q_raw = RING_BLOCK // PARTS
-    for p in range(PARTS):
-        a.mov32_d(RAW + p * q_raw, 0)
-        a.mov32_d(COV + COV4_BYTES * p, 1)
-        a.nop(4)
-        store(a, 0, FFT_IN)
-        store(a, 1, FFT_OUT)
-        a.call_label("sub_measure4_q")
-        a.nop(2)
-
-
-def emit_sub_combine4_q(a: ca.CevaAsm, label: str = "sub_combine4_q") -> None:
-    """One quarter of 4x8-bit packed RAW (r0, r1=r0+64) weighted by WEIGHTS at (r4) -> X8 at (r2): fpvos_comb_add4()."""
-    a.label(label)
+def emit_combine4(a: ca.CevaAsm) -> None:
+    """Weighted sum of 4x8-bit packed RAW to X8, behind previous block's history: fpvos_comb_add4().
+    Strictly leaf (zero nested SQ.call -> safe on single-lr CEVA-XC silicon)."""
+    copy = lambda src, dst, name: rows(a, name, [src], dst, lambda: (a.vadd16("vi0", "vi3", "vi2"), a.nop(2)), HIST * 4 // 64)
+    a.vxor("vi3", "vi3", "vi3")
+    a.nop(2)
+    copy(IQ - HIST * 4, X8 - HIST * 4, "comb4_before")
+    q_raw, q_out = RING_BLOCK // PARTS, RING_BLOCK // 2 // PARTS
+    for cell, val in ((FFT_IN, RAW), (FFT_OUT, X8), (FFT_ARG, WEIGHTS), (FFT_LEFT, PARTS)):
+        a.mov32_d(val, 0)
+        store(a, 0, cell)
+    a.label("comb4_q")
+    load(a, FFT_IN, 6)
+    load(a, FFT_OUT, 7)
+    load(a, FFT_ARG, 8)
+    a.nop(1)
+    a.add_imm(6, 64, 9)
+    a.mov_d_to_r(0, 6)
+    a.mov_d_to_r(2, 7)
+    a.mov_d_to_r(4, 8)
+    a.nop(4)
+    a.mov_d_to_r(1, 9)
+    a.nop(3)
     # Build SUMS+0 = less[16], SUMS+64 = [w0, w2]x8, SUMS+128 = [w1, w3]x8
     a.ldw(4, 0, post_inc=True)          # less
     a.ldw(4, 2, post_inc=True)          # w0 (a1 is clobbered by repeat())
@@ -1150,11 +1170,11 @@ def emit_sub_combine4_q(a: ca.CevaAsm, label: str = "sub_combine4_q") -> None:
     a.vstdw("vi0", 5)
     a.mov32_r(SUMS + 64, 5)
     a.mov32_r(SUMS + 128, 6)
-    repeat(a, 8, f"{label}_wfill")
+    repeat(a, 8, "comb4_wfill")
     a.stw(2, 5, post_inc=True)
     a.stw(4, 5, post_inc=True)
     a.stw(3, 6, post_inc=True)
-    a.label(f"{label}_wfill")
+    a.label("comb4_wfill")
     a.stw(5, 6, post_inc=True)
     a.nop(3)
     a.mov32_r(SUMS, 3)
@@ -1181,7 +1201,7 @@ def emit_sub_combine4_q(a: ca.CevaAsm, label: str = "sub_combine4_q") -> None:
     a.vmovi(-8, 2)
     a.vmovi(16, 3)
     # 88 iterations x 32 samples = 2,816 samples (covers all 2,800 samples of quarter p; next quarter overwrites 16-sample tail)
-    repeat(a, 88, f"{label}_end")
+    repeat(a, 88, "comb4_end")
     for k, step in enumerate(("s1", "s2", "s1", "s3")):
         a.pkt(ca.enc_vlddw(0, "vi8", mode=step, unit=0, vu=0), ca.enc_vlddw(1, "vi8", mode=step, unit=1, vu=1))
         a.nop(1)
@@ -1219,28 +1239,27 @@ def emit_sub_combine4_q(a: ca.CevaAsm, label: str = "sub_combine4_q") -> None:
     a.vsub16("vi8", "vi0", "vi8")
     a.vsub16("vi9", "vi0", "vi9")
     a.vstdw("vi8", 2, mode="s0")
-    a.label(f"{label}_end")
+    a.label("comb4_end")
     a.vstdw("vi9", 2, mode="s0")
     a.nop(2)
-    a.ret()
+    for cell, step in ((FFT_IN, q_raw), (FFT_OUT, q_out), (FFT_ARG, WEIGHTS_BYTES)):
+        load(a, cell, 2)
+        a.mov32_d(step, 3)
+        a.nop(5)
+        a.add(2, 3, 2)
+        a.nop(5)
+        store(a, 2, cell)
+    load(a, FFT_LEFT, 2)
+    a.nop(1)
+    a.sub_imm(2, 1, 2)
+    a.nop(5)
+    store(a, 2, FFT_LEFT)
+    a.cmp_eq_zero(2, pr=0)
+    a.nop(3)
+    a.br("comb4_done", cc="pr0")
     a.nop(2)
-
-
-def emit_combine4(a: ca.CevaAsm) -> None:
-    """Weighted sum of 4x8-bit packed RAW to X8, behind previous block's history: fpvos_comb_add4()."""
-    copy = lambda src, dst, name: rows(a, name, [src], dst, lambda: (a.vadd16("vi0", "vi3", "vi2"), a.nop(2)), HIST * 4 // 64)
-    a.vxor("vi3", "vi3", "vi3")
-    a.nop(2)
-    copy(IQ - HIST * 4, X8 - HIST * 4, "comb4_before")
-    q_raw, q_out = RING_BLOCK // PARTS, RING_BLOCK // 2 // PARTS
-    for p in range(PARTS):
-        a.mov32_r(RAW + p * q_raw, 0)
-        a.mov32_r(RAW + p * q_raw + 64, 1)
-        a.mov32_r(X8 + p * q_out, 2)
-        a.mov32_r(WEIGHTS + WEIGHTS_BYTES * p, 4)
-        a.nop(3)
-        a.call_label("sub_combine4_q")
-        a.nop(2)
+    jump(a, "comb4_q")
+    a.label("comb4_done")
     a.vxor("vi3", "vi3", "vi3")
     a.nop(2)
     copy(X8 + RING_BLOCK // 2 - HIST * 4, IQ + RING_BLOCK // 2 - HIST * 4, "comb4_after")
@@ -2363,14 +2382,11 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     emit_combine4(a)
     a.ret()
     a.nop(2)
-    emit_sub_sum16(a)
     emit_sub_unpack4_q(a)
     emit_sub_seen_clip_mean1(a)
     emit_sub_shift_all4(a)
     emit_sub_pow1(a)
     emit_sub_cross1(a)
-    emit_sub_measure4_q(a)
-    emit_sub_combine4_q(a)
     emit_sub_times8(a, "times8", IQ - HIST * 4, X8 - HIST * 4, RING_BLOCK // 2 + HIST * 4)
     kern.emit_sub_transpose_vtrans(a)
     emit_sub_fir(a, "fir")
@@ -2398,6 +2414,7 @@ class Sim(ceva_sim.CevaSim):
     def _exec_packet(self, idx: int, pc: int) -> int:
         self.cpm.pop(0x24, None)
         n = super()._exec_packet(idx, pc)
+        assert len(self._ret_stack) <= 1, f"nested SQ.call at PC={pc:#x} (depth {len(self._ret_stack)}) clobbers hardware lr on silicon!"
         ctl = self.cpm.get(0x24)
         if ctl:
             ext, dm, size = self.cpm[0x1C], self.cpm[0x20], ctl & 0xFFFFFF
