@@ -1,10 +1,10 @@
 /*
  * s2_loader.h — Volatile Sparrow2 (C5) bootloader/LK staging and stock O4 recovery.
  *
- * Loads optional volatile Cortex-M7 (AP/CP) hooks and CEVA-XC DSP record-chain
- * appendages into Sparrow2 RAM on DJI Goggles 3 (zv902, fw 01.00.1600) without
- * modifying /system, /vendor, or radio flash. Every error path or exit restores
- * DJI's stock O4 radio via s2_radio_stock().
+ * Loads optional volatile Cortex-M7 (AP/L1C) hooks into Sparrow2 RAM on DJI
+ * Goggles 3 (zv902, fw 01.00.1600) without modifying /system, /vendor, or radio
+ * flash. Every error path or exit restores DJI's stock O4 radio via
+ * s2_radio_stock().
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
@@ -20,41 +20,20 @@
 extern "C" {
 #endif
 
-/* CEVA-XC DSP boot-stub (0x73340000) record types in the 0x73200000 chain */
-#define S2_DSP_REC_END   0u
-#define S2_DSP_REC_PMEM  1u
-#define S2_DSP_REC_DMEM  2u
-
-/* 32-byte little-endian record header walked by the CEVA-XC boot stub. */
-typedef struct {
-    uint32_t type;   /* S2_DSP_REC_PMEM (1) or S2_DSP_REC_DMEM (2); 0 terminates */
-    uint32_t length; /* payload bytes (multiple of 4) */
-    uint32_t dst;    /* target PMEM/DMEM/SHARERAM address */
-    uint32_t reserved[5];
-} s2_dsp_record_hdr;
-
 typedef struct {
     const uint8_t *ap_hook;           /* optional AP M7 volatile hook (NULL to skip) */
     size_t         ap_hook_len;
     const uint8_t *l1c_hook;          /* optional L1C M7 volatile hook @ 0x73069000 (NULL to skip) */
     size_t         l1c_hook_len;
-    const uint8_t *dsp_payload;       /* optional CEVA-XC DSP PMEM/DMEM payload (NULL to skip) */
-    size_t         dsp_payload_len;
-    uint32_t       dsp_rec_type;      /* S2_DSP_REC_PMEM or S2_DSP_REC_DMEM */
-    uint32_t       dsp_dst_addr;      /* destination address in DSP PMEM/DMEM */
-    uint32_t       dsp_shm_patch_addr;/* optional 4-byte patch inside a stock type=2 SHARERAM record */
-    uint32_t       dsp_shm_patch_old; /* expected stock word (verified before patching) */
-    uint32_t       dsp_shm_patch_new; /* replacement word */
     int            widen_5g_band;     /* nonzero: widen 5 GHz RFIC table to 5470..5970 MHz */
 } s2_load_plan;
 
 typedef struct {
     uint32_t cur_nf;        /* L1C_RF_CUR_NF (low 16 bits = freq_mhz - 3186) */
-    uint32_t meta;          /* settle_ms (from tune) or ap_tick (from rx_stats) */
+    uint32_t meta;          /* settle_ms (from tune) */
     uint32_t rx_power[4];   /* RXDFE_POWER(0..3): mean I^2+Q^2 over last 1 ms */
     uint32_t rx_ticks[4];   /* RXDFE_TICKS(0..3): active 1 ms window counters */
     uint32_t search_br;     /* L1C_SEARCH_BR (0xe11ae11b when held) */
-    uint32_t dsp_heartbeat; /* CEVA-XC persistent worker poll counter */
 } s2_rx_stats;
 
 #define S2_TX_MAX_SAMPLES   25600u      /* 1.6667 ms @ 15.36 MS/s hard safety cap (102,400 B) */
@@ -96,7 +75,6 @@ typedef struct {
 int s2_bridge_read_shm(uint32_t addr, void *out, size_t len, int timeout_ms);
 int s2_bridge_write_shm(uint32_t addr, const void *data, size_t len, int timeout_ms);
 int s2_bridge_tune_5g(uint32_t freq_mhz, uint32_t bw_code, s2_rx_stats *out, int timeout_ms);
-int s2_bridge_capture_iq(uint32_t ant_mask, void *out, size_t len, size_t *out_got, int timeout_ms);
 /* Our own DSP image: stage loader + sections and arm the swap (done in the next ring stream, once the search is held) */
 int s2_bridge_dsp_image(const uint8_t *boot, size_t boot_len, const uint8_t *image, size_t image_len);
 int s2_bridge_dsp_status(uint32_t out[16], int timeout_ms);
@@ -115,7 +93,6 @@ int s2_bridge_tx_stage(const void *iq_ci16, size_t n_samples, int timeout_ms);
 #define S2_STREAM_F_HOLD     0x200u      /* with it: stop the stock search, which pauses the receiver for 8 ms at a time */
 #define S2_STREAM_F_BOTH     0x1000u     /* with RING and DDC, once our DSP image runs: antennas 0 and 1 combined; the antenna is
                                           * then the one for samples as they are */
-#define S2_STREAM_F_CAL      0x400u      /* bench: header words 8..15 compare the ring with the L1C's copy */
 #define S2_FIQ_SLOT_BYTES    65536u      /* 64 B hdr + 61,440 B IQ + pad + seq_tail @ 0xfffc */
 #define S2_FIQ_PAYLOAD_BYTES 61440u      /* 15,360 complex int16 = 1.000 ms @ 15.36 MS/s */
 #define S2_FIQ_BINS_BYTES    22528u      /* payload of a slot with symbols our DSP image has transformed: up to 11 x 512 bins */
@@ -278,16 +255,6 @@ int s2_bridge_stream_duplex(uint32_t ant_select, uint32_t n_frames,
                             s2_duplex_pull_cb pull, void *pull_ctx,
                             const volatile int *stop,
                             uint32_t *out_frames, int timeout_ms);
-
-/* Build a 32-byte CEVA-XC record header + payload + 32-byte zero terminator into `out`.
- * Returns total bytes written, or negative on error. */
-int s2_dsp_record_build(uint32_t type, uint32_t dst_addr,
-                        const uint8_t *payload, size_t payload_len,
-                        uint8_t *out, size_t out_cap);
-
-/* Locate the byte offset of the 32-byte zero terminator in a CEVA-XC record chain image.
- * Returns offset (>= 0) on success, negative if malformed or unterminated. */
-int s2_dsp_chain_find_end(const uint8_t *chain, size_t chain_len, int *out_records);
 
 /* Stop dji_sdrs_agent, reset Sparrow2, stage stock firmware + volatile plan, and start.
  * Refuses to patch if expected fw 01.00.1600 words do not match. Returns 0 on success. */

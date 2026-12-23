@@ -206,26 +206,6 @@ static void test_uplink_ifft_synthesis(void) {
     free(td);
 }
 
-static void test_s2_dsp_record_chain(void) {
-    uint8_t payload_a[12] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
-    uint8_t payload_b[20];
-    memset(payload_b, 0x5a, sizeof payload_b);
-
-    uint8_t chain[256];
-    int n1 = s2_dsp_record_build(S2_DSP_REC_PMEM, 0x0002c000u, payload_a, sizeof payload_a, chain, sizeof chain);
-    assert(n1 == 32 + 12 + 32);
-    int recs = 0;
-    int end1 = s2_dsp_chain_find_end(chain, (size_t)n1, &recs);
-    assert(end1 == 44 && recs == 1);
-
-    /* Splice a second DMEM record right at the zero terminator */
-    int n2 = s2_dsp_record_build(S2_DSP_REC_DMEM, 0x73280000u, payload_b, sizeof payload_b,
-                                 chain + end1, sizeof(chain) - (size_t)end1);
-    assert(n2 == 32 + 20 + 32);
-    int end2 = s2_dsp_chain_find_end(chain, (size_t)(end1 + n2), &recs);
-    assert(end2 == 44 + 52 && recs == 2);
-}
-
 /* The DSP's slot resampler against the floating-point down-converter, on a tone 700 kHz above the mixer's 480 kHz below
  * the centre, and with an interferer the filter must remove */
 static void test_slot_resampler(void) {
@@ -1573,7 +1553,6 @@ int main(void) {
     test_unwrap_after_pause();
     test_4ant_15m36_rx_chain();
     test_uplink_ifft_synthesis();
-    test_s2_dsp_record_chain();
     test_slot_resampler();
     test_bins_schedule();
     test_slot_bins();

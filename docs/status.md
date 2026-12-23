@@ -74,9 +74,9 @@ On air with the P1, CH 15, runs of 4 to 15 s. How they are made: architecture.md
   waveforms correlate 0.993 to 0.994 with those the P1 accepted. The DSP's symbols are 43 dB above their error.
 - Not tried: an air unit first heard once the stream runs (`SAY_BURST`: the host rewrites both slots), pairing with a new address, `--mcs=3`, a session from the menu, runs of minutes.
 
-Switches for comparison: `FPVOS_RING=0` (RXDFE banks instead of the IQ dump ring), `FPVOS_DSP=0` (stock DSP firmware).
+Switch for comparison: `FPVOS_RING=0` (RXDFE banks instead of the IQ dump ring).
 
-`join` chooses the air unit's rate by the failed blocks, and the modem steps down by itself (item 18). For the bench, `--mcs=auto:3` sets a maximum and `--mcs=3` (or
+`join` chooses the air unit's rate by the failed blocks, and the modem steps down by itself (item 17). For the bench, `--mcs=auto:3` sets a maximum and `--mcs=3` (or
 -1, 0, 5, 6, 8, 10) keeps one rate. Tried on the goggles: `--mcs=0` and `--mcs=-1`, 8 s
 each; the air unit went there and stayed. Still to check there, with the video rate and signal strength in DJI's own OSD
 elements:
@@ -170,34 +170,32 @@ pair (12 without it, 10 at MCS 10; at most 31). `passes=` in the status line is 
    antennas 2 and 3. `sum=` in the status line is each antenna's share.
 6. The start in the modem too: in work. Finding the rhythm and learning symbol 0's signs are still the ARM's, from samples
    and symbols.
-7. Remove what only the stock DSP firmware's path needs, and the probe image (`fpvos_dsp_phy.s`, `fpvos_dsp_probe.*`,
-   `ceva_sim_test.py`).
-8. Pairing with the replies made here, a session from the menu, and longer runs ("Replies" above). Comes first.
-9. Recalibrate the TX latency on lane 2, then drop the `--ul-us` workaround. Make `--fem2=01:02` the default if confirmed.
-10. Some stock RFC programs may still overlap a reply (`stock_mid`).
-11. More of the modem: more correction passes for weak words while the block has time left (the limits are 20 a job, 6 a pair; about
+7. Pairing with the replies made here, a session from the menu, and longer runs ("Replies" above). Comes first.
+8. Recalibrate the TX latency on lane 2, then drop the `--ul-us` workaround. Make `--fem2=01:02` the default if confirmed.
+9. Some stock RFC programs may still overlap a reply (`stock_mid`).
+10. More of the modem: more correction passes for weak words while the block has time left (the limits are 20 a job, 6 a pair; about
     80 % of the DSP's time is free), and the receive correction per antenna (worth 0.05 dB at 15 dB SNR, 1.5 dB at 30 dB).
-12. Try the rest of the session on the goggles (above). Channels other than CH 15. Take up a lost link without loading the
+11. Try the rest of the session on the goggles (above). Channels other than CH 15. Take up a lost link without loading the
     radio anew. Send the other commands to the air unit. The OSD shows over live video.
     Five short runs with it and five without: about 61 pictures/s from 5 s to 9 s in both. Three of the five with it had a
     decoder error, none without; blocks were lost in those three runs, but whether the OSD plays a part is open. In
     another run with it the air unit dropped the link after 6 s and came back 4 s later. The INAV font is untried.
-13. Find out why MCS 6 blocks failed in the weak run (peak 200..500 of 2047). Not receiver noise: that is ~1.3 counts at
+12. Find out why MCS 6 blocks failed in the weak run (peak 200..500 of 2047). Not receiver noise: that is ~1.3 counts at
     the stock gain, 40 dB below such a signal, and more gain would win 2 dB at most. No recording of such a run exists yet
     (`FPVOS_JOIN_RING_BAD` will make one); in all recordings the channel is flat over the signal's width. One likely part
     is fixed: a burst's sign hung on leakage, and noise could flip it.
-14. Find out why one start heard no air unit. `join` now prints what it received.
-15. **The stock USB driver on the AP gave out long packets from the host with the length of a short one right behind them**, about one
+13. Find out why one start heard no air unit. `join` now prints what it received.
+14. **The stock USB driver on the AP gave out long packets from the host with the length of a short one right behind them**, about one
     start in eight: the first 16 bytes, then the following packets taken for the rest. Seen in a copy of a damaged order. It
     probably also swallowed the READYs of the builds before. The host now sends one transfer at a time. Orders have a checksum
     besides; the bursts for the slots, the receiver's orders and the gain have none.
-16. Look at DJI's bitrate and signal bars in a session with an air unit. The bitrate went back and forth between 0.0 Mbps and
+15. Look at DJI's bitrate and signal bars in a session with an air unit. The bitrate went back and forth between 0.0 Mbps and
     our value, because DJI's modem service goes on reporting its own link (`HdvtManager::codecRatePush`), with zeros;
     `stock_osd.c` now drops those. The bitrate is the one next to the signal, no longer the debug display further up, and the
     signal bars show at all. With `osd-test` all of this is right, but it was not checked that DJI's zeros came during it.
     `fpvos.so` and `fpvos_view` must be of the same build, or the OSD stays away without a message.
-17. A setting for the rate in the menu (`--mcs=` exists).
-18. More video bitrate. The air unit's encoder takes 57 % of the link's rate (kestrel-air, `radio_tgt_bitrate()`): about 1.8 Mbps
+16. A setting for the rate in the menu (`--mcs=` exists).
+17. More video bitrate. The air unit's encoder takes 57 % of the link's rate (kestrel-air, `radio_tgt_bitrate()`): about 1.8 Mbps
     at MCS 6 at 5 MHz, 2.8 at MCS 8, 3.7 at MCS 10, our maximum. The wider modes (MCS 6 at 10 MHz 3.7, MCS 10 at 20 MHz 14.9) we do not
     receive.
     **MCS 8** is 16-QAM with MCS 6's interleaver and signs, rate 3/4 matrix B, 8 words, one part of 1,728 bytes. **MCS 10** is 64-QAM,

@@ -32,13 +32,6 @@
 #include "tg_fpvos_contract.h"
 #endif
 
-static void wr_le32(uint8_t *p, uint32_t v) {
-    p[0] = (uint8_t)(v & 0xffu);
-    p[1] = (uint8_t)((v >> 8) & 0xffu);
-    p[2] = (uint8_t)((v >> 16) & 0xffu);
-    p[3] = (uint8_t)((v >> 24) & 0xffu);
-}
-
 static uint32_t rd_le32(const uint8_t *p) {
     return (uint32_t)p[0]
          | ((uint32_t)p[1] << 8)
@@ -53,43 +46,6 @@ static size_t slot_wire_bytes(const uint8_t *slot) {
     const uint32_t n = rd_le32(slot + 28u);
     if (n == S2_FIQ_WORDS_BYTES || n == S2_FIQ_SEEK_BYTES) return S2_WIRE_WORDS;
     return n == S2_FIQ_DDC_BYTES || n == S2_FIQ_BINS_BYTES ? S2_FIQ_SLOT_BYTES / 2u : S2_FIQ_SLOT_BYTES;
-}
-
-int s2_dsp_record_build(uint32_t type, uint32_t dst_addr,
-                        const uint8_t *payload, size_t payload_len,
-                        uint8_t *out, size_t out_cap) {
-    if (!out || !payload || payload_len == 0u) return -1;
-    if (type != S2_DSP_REC_PMEM && type != S2_DSP_REC_DMEM) return -2;
-
-    size_t aligned_len = (payload_len + 3u) & ~(size_t)3u;
-    size_t total = 32u + aligned_len + 32u; /* header + payload + zero terminator */
-    if (out_cap < total) return -3;
-
-    memset(out, 0, total);
-    wr_le32(out + 0, type);
-    wr_le32(out + 4, (uint32_t)aligned_len);
-    wr_le32(out + 8, dst_addr);
-    memcpy(out + 32, payload, payload_len);
-    return (int)total;
-}
-
-int s2_dsp_chain_find_end(const uint8_t *chain, size_t chain_len, int *out_records) {
-    if (!chain || chain_len < 32u) return -1;
-    size_t off = 0u;
-    int count = 0;
-    while (off + 32u <= chain_len) {
-        uint32_t type = rd_le32(chain + off);
-        uint32_t len = rd_le32(chain + off + 4u);
-        if (type == S2_DSP_REC_END && len == 0u) {
-            if (out_records) *out_records = count;
-            return (int)off;
-        }
-        if ((type != S2_DSP_REC_PMEM && type != S2_DSP_REC_DMEM) || len == 0u) return -2;
-        if (len > chain_len - (off + 32u)) return -3;
-        off += 32u + len;
-        count++;
-    }
-    return -4;
 }
 
 /* 16 scheduler telemetry words (+4 AP extras from CMD_SCHED_CTL), see fpvos_tx_sched.h. */
@@ -136,11 +92,7 @@ static void sched_tlm_parse(const uint32_t *w, size_t nwords, s2_sched_tlm *out)
 #define S2_DOWNLOAD_BUF    0x61128000u
 #define S2_LK_AFTER_AP     0x6110bcc9u
 
-/* Stock staging split around modem-sparrow-dsp: LK kicks L1C as soon as l1c.img
- * lands, and L1C immediately boots the CEVA-XC DSP from 0x73200000 (then reuses
- * 0x73200000 as RX sample RAM). So DSP record-chain patching MUST happen right
- * after modem-sparrow-dsp and before modem-sparrow-l1c. */
-static const struct { const char *part, *file; } k_stage_pre_dsp[] = {
+static const struct { const char *part, *file; } k_stage[] = {
     { "modem-pub_key",         FW_DIR  "bootarea.img" },
     { "modem-sparrow-scp",     SET_DIR "scp.img" },
     { "modem-sparrow-info",    SET_DIR "share_info.bin" },
@@ -150,9 +102,6 @@ static const struct { const char *part, *file; } k_stage_pre_dsp[] = {
     { "modem-sparrow-rfnvram", CALI_DIR "rf_nvram.bin" },
     { "modem-sparrow-ipc",     SET_DIR "ipc.bin" },
     { "modem-sparrow-dsp",     SET_DIR "dsp.img" },
-};
-
-static const struct { const char *part, *file; } k_stage_post_dsp[] = {
     { "modem-sparrow-l1c",     SET_DIR "l1c.img" },
     { "modem-sparrow-cp",      SET_DIR "cp.img" },
     { "modem-sparrow-ap",      SET_DIR "ap.img" },
@@ -355,22 +304,6 @@ static int lk_read_word(int fd, uint32_t addr, uint32_t *val) {
     return 0;
 }
 
-static int lk_read_3words(int fd, uint32_t addr, uint32_t *w0, uint32_t *w1, uint32_t *w2) {
-    char out[1024], tag[16];
-    if (lk_cmd(fd, out, sizeof out, "dw 0x%x 12", addr) < 0) return -1;
-    snprintf(tag, sizeof tag, "0x%08x:", addr);
-    for (char *q = out; *q; q++) if (*q >= 'A' && *q <= 'F') *q = (char)(*q + 32);
-    char *p = strstr(out, tag);
-    if (!p) return -1;
-    char *end = NULL;
-    *w0 = (uint32_t)strtoul(p + strlen(tag), &end, 16);
-    if (!end) return -1;
-    *w1 = (uint32_t)strtoul(end, &end, 16);
-    if (!end) return -1;
-    *w2 = (uint32_t)strtoul(end, &end, 16);
-    return 0;
-}
-
 static int lk_write_word(int fd, uint32_t addr, uint32_t val) {
     char out[512];
     return lk_cmd(fd, out, sizeof out, "mw 0x%x 0x%08x", addr, val);
@@ -447,77 +380,10 @@ int s2_radio_load_volatile(const s2_load_plan *plan, const volatile int *stop) {
     if (r < 0) { s2_fail("no LK console prompt"); goto done; }
     r = -1;
 
-    /* Hold boot after ap.img so we can verify signatures and stage volatile payloads. */
+    /* Hold boot after ap.img so we can verify signatures and stage volatile hooks. */
     if (lk_cmd(tty, out, sizeof out, "mb 0x%x 0x57", S2_LK_AFTER_AP) < 0) goto done;
-    for (size_t i = 0; i < sizeof k_stage_pre_dsp / sizeof *k_stage_pre_dsp; i++) {
-        if ((stop && *stop) || fb_file(fd, k_stage_pre_dsp[i].part, k_stage_pre_dsp[i].file) < 0) goto done;
-    }
-
-    /* Patch the plaintext CEVA-XC DSP record chain at 0x73200000 BEFORE l1c.img kicks DSP. */
-    if ((plan->dsp_payload && plan->dsp_payload_len > 0u) || plan->dsp_shm_patch_addr) {
-        uint32_t base = (uint32_t)TG_S2DSP_RECORD_CHAIN_BASE;
-        uint32_t off = 0u;
-        int found_end = 0;
-        int patched_shm = 0;
-        int rec = 0;
-        for (; rec < 256; rec++) {
-            uint32_t rtype = 0, rlen = 0, rdst = 0;
-            if (lk_read_3words(tty, base + off, &rtype, &rlen, &rdst) < 0) goto done;
-            if (rtype == S2_DSP_REC_END && rlen == 0u) { found_end = 1; break; }
-            if ((rtype != S2_DSP_REC_PMEM && rtype != S2_DSP_REC_DMEM) || rlen == 0u || off + 32u + rlen > 0x100000u) {
-                s2_fail("unexpected DSP record %d at 0x%08x: type=0x%x len=0x%x dst=0x%08x",
-                        rec, base + off, rtype, rlen, rdst);
-                goto done;
-            }
-
-            if (plan->dsp_shm_patch_addr && rtype == S2_DSP_REC_DMEM &&
-                plan->dsp_shm_patch_addr >= rdst &&
-                plan->dsp_shm_patch_addr + 4u <= rdst + rlen) {
-                uint32_t patch_at = base + off + 32u + (plan->dsp_shm_patch_addr - rdst);
-                uint32_t cur_w = 0;
-                if (lk_read_word(tty, patch_at, &cur_w) < 0 || cur_w != plan->dsp_shm_patch_old) {
-                    s2_fail("DSP SHM patch mismatch at 0x%08x (ram 0x%08x got 0x%08x, want 0x%08x)",
-                            plan->dsp_shm_patch_addr, patch_at, cur_w, plan->dsp_shm_patch_old);
-                    goto done;
-                }
-                if (lk_write_word(tty, patch_at, plan->dsp_shm_patch_new) < 0 ||
-                    lk_read_word(tty, patch_at, &cur_w) < 0 || cur_w != plan->dsp_shm_patch_new) {
-                    s2_fail("DSP SHM patch write/verify failed at 0x%08x", patch_at);
-                    goto done;
-                }
-                fprintf(stderr, "s2_loader: patched DSP SHM 0x%08x (ram 0x%08x): 0x%08x -> 0x%08x\n",
-                        plan->dsp_shm_patch_addr, patch_at, plan->dsp_shm_patch_old, plan->dsp_shm_patch_new);
-                patched_shm = 1;
-            }
-            off += 32u + rlen;
-        }
-        if (!found_end) { s2_fail("could not locate CEVA-XC DSP record-chain end after %d records", rec); goto done; }
-        if (plan->dsp_shm_patch_addr && !patched_shm) {
-            s2_fail("DSP SHM patch address 0x%08x not found in %d records", plan->dsp_shm_patch_addr, rec);
-            goto done;
-        }
-
-        if (plan->dsp_payload && plan->dsp_payload_len > 0u) {
-            size_t rec_cap = 32u + ((plan->dsp_payload_len + 3u) & ~(size_t)3u) + 32u;
-            uint8_t *rec_buf = malloc(rec_cap);
-            if (!rec_buf) goto done;
-            int rec_len = s2_dsp_record_build(plan->dsp_rec_type, plan->dsp_dst_addr,
-                                              plan->dsp_payload, plan->dsp_payload_len,
-                                              rec_buf, rec_cap);
-            int ok = (rec_len > 0) &&
-                     fb_send(fd, NULL, rec_buf, (size_t)rec_len) == 0 &&
-                     lk_cmd(tty, out, sizeof out, "mc 0x%x 0x%x 0x%x",
-                            S2_DOWNLOAD_BUF, base + off, (unsigned)rec_len) == 0;
-            free(rec_buf);
-            if (!ok) goto done;
-            fprintf(stderr, "s2_loader: appended DSP record at 0x%08x (%d records, +%zu B -> 0x%08x)\n",
-                    base + off, rec, plan->dsp_payload_len, plan->dsp_dst_addr);
-        }
-    }
-
-    /* Now stage l1c (which boots our patched DSP!), cp, and ap (held by S2_LK_AFTER_AP). */
-    for (size_t i = 0; i < sizeof k_stage_post_dsp / sizeof *k_stage_post_dsp; i++) {
-        if ((stop && *stop) || fb_file(fd, k_stage_post_dsp[i].part, k_stage_post_dsp[i].file) < 0) goto done;
+    for (size_t i = 0; i < sizeof k_stage / sizeof *k_stage; i++) {
+        if ((stop && *stop) || fb_file(fd, k_stage[i].part, k_stage[i].file) < 0) goto done;
     }
 
     /* Firmware safety gate: verify expected fw 01.00.1600 words before touching AP/L1C RAM. */
@@ -694,7 +560,6 @@ done:
 #define FPVS_MAGIC          0x53565046u
 #define FPVS_CMD_RDSHM      2u
 #define FPVS_CMD_TUNE_5G    4u
-#define FPVS_CMD_CAPTURE_IQ 6u
 #define FPVS_CMD_WRSHM         8u
 #define FPVS_CMD_TX_INFO       11u
 #define FPVS_CMD_TX_STAGE      12u
@@ -811,7 +676,7 @@ int s2_bridge_write_shm(uint32_t addr, const void *data, size_t len, int timeout
     return bridge_xfer_ex(FPVS_CMD_WRSHM, addr, (uint32_t)len, data, len, NULL, 0u, NULL, NULL, timeout_ms);
 }
 
-static void unpack_rx_stats(const uint32_t w[12], s2_rx_stats *out) {
+static void unpack_rx_stats(const uint32_t w[11], s2_rx_stats *out) {
     out->cur_nf        = w[0];
     out->meta          = w[1];
     out->rx_power[0]   = w[2];
@@ -823,27 +688,17 @@ static void unpack_rx_stats(const uint32_t w[12], s2_rx_stats *out) {
     out->rx_ticks[2]   = w[8];
     out->rx_ticks[3]   = w[9];
     out->search_br     = w[10];
-    out->dsp_heartbeat = w[11];
 }
 
 int s2_bridge_tune_5g(uint32_t freq_mhz, uint32_t bw_code, s2_rx_stats *out, int timeout_ms) {
     if (freq_mhz < 5130u || freq_mhz > 5969u) return -1;
     uint32_t nf = freq_mhz - 3186u;
-    uint32_t w[12] = { 0 };
+    uint32_t w[11] = { 0 };
     uint32_t got = 0, st = 0;
     if (bridge_xfer_ex(FPVS_CMD_TUNE_5G, nf, bw_code, NULL, 0u, w, sizeof w, &got, &st, timeout_ms) < 0)
         return -1;
     if (out && got == sizeof w) unpack_rx_stats(w, out);
     return (st == 0u && got == sizeof w) ? 0 : -1;
-}
-
-int s2_bridge_capture_iq(uint32_t ant_mask, void *out, size_t len, size_t *out_got, int timeout_ms) {
-    if (!out || len < 64u || len > 733184u) return -1;
-    uint32_t got = 0;
-    if (bridge_xfer_ex(FPVS_CMD_CAPTURE_IQ, ant_mask, (uint32_t)len, NULL, 0u, out, len, &got, NULL, timeout_ms) < 0)
-        return -1;
-    if (out_got) *out_got = (size_t)got;
-    return (got > 0u) ? 0 : -1;
 }
 
 void s2_dsp_image_report(void) {
@@ -1436,11 +1291,6 @@ int s2_bridge_write_shm(uint32_t addr, const void *data, size_t len, int timeout
 
 int s2_bridge_tune_5g(uint32_t freq_mhz, uint32_t bw_code, s2_rx_stats *out, int timeout_ms) {
     (void)freq_mhz; (void)bw_code; (void)out; (void)timeout_ms;
-    return -1;
-}
-
-int s2_bridge_capture_iq(uint32_t ant_mask, void *out, size_t len, size_t *out_got, int timeout_ms) {
-    (void)ant_mask; (void)out; (void)len; (void)out_got; (void)timeout_ms;
     return -1;
 }
 
