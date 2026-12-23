@@ -28,8 +28,11 @@
 #endif
 #ifdef __ANDROID__
 #include <sys/system_properties.h>
+#include "fpvos_l1c_lite.h"
 #include "tg_contract.h"
 #include "tg_fpvos_contract.h"
+_Static_assert((uint32_t)TG_S2DSP_L1C_LITE_MAGIC == FPVOS_L1C_MAGIC, "l1c_lite_magic mismatch");
+_Static_assert((uint32_t)TG_S2DSP_L1C_DTCM_GLOBAL == FPVOS_L1C_MBOX_GLOBAL, "l1c_dtcm_global mismatch");
 #endif
 
 static void wr_le32(uint8_t *p, uint32_t v) {

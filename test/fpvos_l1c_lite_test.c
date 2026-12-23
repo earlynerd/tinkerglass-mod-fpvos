@@ -12,6 +12,21 @@
 #include "ar8030_tx.h"
 #include "fpvos_l1c_lite.h"
 #include "open8030_mac.h"
+#include "tg_fpvos_contract.h"
+
+_Static_assert((uint32_t)TG_S2DSP_L1C_ITCM_GLOBAL == 0x71000000u, "l1c_itcm_global");
+_Static_assert((uint32_t)TG_S2DSP_L1C_DTCM_GLOBAL == FPVOS_L1C_MBOX_GLOBAL, "l1c_dtcm_global");
+_Static_assert((uint32_t)TG_S2DSP_L1C_LITE_MAGIC == FPVOS_L1C_MAGIC, "l1c_lite_magic");
+_Static_assert((uint32_t)TG_S2DSP_IQ_RING_BASE == 0x732f0000u, "iq_ring_base");
+_Static_assert((uint32_t)TG_S2DSP_AMT_SHM_BASE == 0x73005000u, "amt_shm_base");
+_Static_assert((uint32_t)TG_S2DSP_MDM_SEQ0_CTRL == 0x52000800u, "mdm_seq0_ctrl");
+_Static_assert((uint32_t)TG_S2DSP_MDM_SEQ0_RAM == 0x5200d000u, "mdm_seq0_ram");
+_Static_assert((uint32_t)TG_S2DSP_MDM_SEQ0_SPI == 0x5200d800u, "mdm_seq0_spi");
+_Static_assert((uint32_t)TG_S2DSP_L1C_SYS_GATE0 == 0x4000107cu, "l1c_sys_gate0");
+_Static_assert((uint32_t)TG_S2DSP_L1C_SYS_GATE1 == 0x40001080u, "l1c_sys_gate1");
+_Static_assert((uint32_t)TG_S2DSP_L1C_RST_CLR == 0x50013138u, "l1c_rst_clr");
+_Static_assert((uint32_t)TG_S2DSP_L1C_RST_SET == 0x5001313cu, "l1c_rst_set");
+_Static_assert((uint32_t)TG_S2DSP_L1C_RST_STAT == 0x50013140u, "l1c_rst_stat");
 
 static int g_fail;
 #define CHECK(c)                                                                  \
