@@ -601,7 +601,16 @@ __attribute__((noinline, minsize))
 static void rxgain_apply(void) {
     const int lite = l1c_lite_on();
     const uint32_t t = lite ? 0u : REG32((uint32_t)TG_S2DSP_L1C_RX_GAIN_TABLE_PTR);
-    if (!lite) {
+    volatile struct fpvos_l1c_mbox *mb = (volatile struct fpvos_l1c_mbox *)(uintptr_t)TG_S2DSP_L1C_DTCM_GLOBAL;
+    if (lite) {
+        for (uint32_t a = 0u; !g_rxg_on && a < 2u; a++) {
+            uint32_t idx = mb->gain_idx[a];
+            if (idx >= RXGAIN_STEPS) idx = RXGAIN_STEPS - 1u;
+            uint32_t base = idx > FPVOS_GAIN_MAX_DOWN ? idx - FPVOS_GAIN_MAX_DOWN : 0u;
+            g_rxg_base[a] = base;
+            g_rxg[a].down = idx - base;
+        }
+    } else {
         if (t < 0x73002b54u || t > 0x73003000u || (t & 3u)) { g_rxg_err++; return; }
         for (uint32_t a = 0u; !g_rxg_on && a < 2u; a++) {
             uint32_t byte = (RXGAIN_WORD(a) >> 17) & 0xffu, k = 0u;
@@ -615,14 +624,14 @@ static void rxgain_apply(void) {
     if (lite) {
         for (uint32_t a = 0u; a < 2u; a++) {
             uint32_t d = g_rxg_fix == RXGAIN_AUTO ? g_rxg[a].down : (g_rxg_fix & 63u);
-            if (d >= RXGAIN_STEPS) d = RXGAIN_STEPS - 1u;
-            packed |= (d << (a << 3));
+            uint32_t k = g_rxg_base[a] + d;
+            if (k >= RXGAIN_STEPS) k = RXGAIN_STEPS - 1u;
+            packed |= (k << (a << 3));
         }
         bad = (l1c_lite_rpc(FPVOS_L1C_CMD_SET_GAIN_STEPS, 0x03u, packed, 0u) != FPVOS_L1C_OK);
     } else {
         bad = rfspi0_write(0x7c00u); /* register bank 0, as the stock lists do */
     }
-    volatile struct fpvos_l1c_mbox *mb = (volatile struct fpvos_l1c_mbox *)(uintptr_t)TG_S2DSP_L1C_DTCM_GLOBAL;
     for (uint32_t a = 0u; a < 2u; a++) {
         const uint32_t down = g_rxg_fix == RXGAIN_AUTO ? g_rxg[a].down : g_rxg_fix & 63u;
         uint32_t k = g_rxg_base[a] + down;

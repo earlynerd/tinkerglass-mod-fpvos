@@ -17,6 +17,7 @@
 #include "l1c/s2_crt0.h"
 #include "l1c/s2_cm7.h"
 #include "../../include/fpvos_l1c_lite.h"
+#include "../../include/fpvos_rx_gain.h"
 
 #include "l1c/rfic.c"
 #include "l1c/rxdfe.c"
@@ -30,6 +31,10 @@ static volatile struct fpvos_l1c_mbox g_mbox;
 static uint32_t g_prev_sf;
 static uint32_t g_cur_lpf_mult;
 static int      g_has_tuned;
+static uint8_t  g_agc_auto;
+static uint8_t  g_agc_ms[4];
+static uint8_t  g_agc_quiet[4];
+static uint32_t g_agc_peak[4];
 
 static void clear_mbox(void)
 {
@@ -42,6 +47,60 @@ static void sync_gain_mbox(void)
     for (unsigned a = 0u; a < 4u; a++) {
         g_mbox.gain_idx[a]  = g_gain_idx[a];
         g_mbox.gain_byte[a] = g_gain_byte[a];
+    }
+}
+
+static void agc_reset(int enable)
+{
+    g_agc_auto = enable ? 1u : 0u;
+    for (unsigned a = 0u; a < 4u; a++) {
+        g_agc_ms[a]    = 0u;
+        g_agc_quiet[a] = 0u;
+        g_agc_peak[a]  = 0u;
+    }
+}
+
+static void agc_on_1khz_tick(void)
+{
+    uint32_t mask = g_mbox.ant_mask & 0x0fu;
+    if (!g_agc_auto || g_tx_active || mask == 0u) return;
+    uint8_t steps[4];
+    uint32_t changed = 0u;
+    for (unsigned a = 0u; a < 4u; a++) {
+        steps[a] = g_gain_idx[a];
+        if (!(mask & (1u << a))) continue;
+        uint32_t pwr = S2_REG32(RXDFE_POWER_REG(a));
+        if (pwr > FPVOS_GAIN_CLIP) {
+            uint32_t nxt = (uint32_t)steps[a] + 4u; /* fast -8 dB clip recovery */
+            if (nxt >= FPVOS_L1C_GAIN_STEPS) nxt = FPVOS_L1C_GAIN_STEPS - 1u;
+            if (nxt != steps[a]) { steps[a] = (uint8_t)nxt; changed |= (1u << a); }
+            g_agc_ms[a] = 0u; g_agc_peak[a] = 0u; g_agc_quiet[a] = 0u;
+            continue;
+        }
+        if (pwr > g_agc_peak[a]) g_agc_peak[a] = pwr;
+        if (++g_agc_ms[a] < FPVOS_GAIN_LOOK) continue;
+        uint32_t pk = g_agc_peak[a];
+        g_agc_ms[a]   = 0u;
+        g_agc_peak[a] = 0u;
+        if (pk > FPVOS_GAIN_HIGH) {
+            g_agc_quiet[a] = 0u;
+            uint32_t nxt = steps[a];
+            for (uint32_t p = pk; p > FPVOS_GAIN_TARGET && nxt + 1u < FPVOS_L1C_GAIN_STEPS; p = (p / 8u) * 5u) {
+                nxt++;
+            }
+            if (nxt != steps[a]) { steps[a] = (uint8_t)nxt; changed |= (1u << a); }
+        } else if (pk < FPVOS_GAIN_LOW) {
+            if (++g_agc_quiet[a] >= 4u) {
+                g_agc_quiet[a] = 0u;
+                if (steps[a] > 0u) { steps[a]--; changed |= (1u << a); }
+            }
+        } else {
+            g_agc_quiet[a] = 0u;
+        }
+    }
+    if (changed) {
+        (void)rfic_set_gain_steps(changed, steps);
+        sync_gain_mbox();
     }
 }
 
@@ -81,12 +140,14 @@ static enum fpvos_l1c_status handle_tune(uint32_t freq_arg, uint32_t mode_arg, i
         for (unsigned a = 0u; a < 4u; a++) g_mbox.rx_trim[a] = trims[a];
     }
 
+    int auto_gain = (gain_arg == FPVOS_L1C_GAIN_KEEP || gain_arg == FPVOS_L1C_GAIN_DB_MAX);
     uint8_t steps[4];
     for (unsigned a = 0u; a < 4u; a++) {
         if (gain_arg == FPVOS_L1C_GAIN_KEEP && g_has_tuned) {
             steps[a] = g_gain_idx[a];
         } else {
-            int32_t db = (gain_arg == FPVOS_L1C_GAIN_KEEP) ? FPVOS_L1C_GAIN_DB_MAX : gain_arg;
+            /* Start mid-range (+25 dB) under pre-lock AGC so near-field never clips on ms 0. */
+            int32_t db = auto_gain ? 25 : gain_arg;
             steps[a] = fpvos_l1c_gain_db_to_step(db, (int32_t)g_rx_gain_trim[a]);
         }
     }
@@ -138,6 +199,7 @@ static enum fpvos_l1c_status handle_tune(uint32_t freq_arg, uint32_t mode_arg, i
     g_mbox.ring_base      = g_rx_ring_base;
     g_mbox.ring_len       = g_rx_ring_len;
     g_mbox.state          = FPVOS_L1C_STATE_RUNNING;
+    agc_reset(auto_gain);
     sync_gain_mbox();
 
     /* Mirror into SHARERAM L1C_SHM telemetry so existing diagnostics work identically. */
@@ -212,6 +274,7 @@ static uint32_t dispatch_cmd(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2)
 
     case FPVOS_L1C_CMD_SET_GAIN_DB: {
         if (g_mbox.state != FPVOS_L1C_STATE_RUNNING) return FPVOS_L1C_NOT_RUNNING;
+        agc_reset(0);
         uint32_t mask = a0 ? (a0 & 0x0fu) : g_mbox.ant_mask;
         int32_t db[4] = {
             (int16_t)(a1 & 0xffffu), (int16_t)((a1 >> 16) & 0xffffu),
@@ -228,6 +291,7 @@ static uint32_t dispatch_cmd(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2)
 
     case FPVOS_L1C_CMD_SET_GAIN_STEPS: {
         if (g_mbox.state != FPVOS_L1C_STATE_RUNNING) return FPVOS_L1C_NOT_RUNNING;
+        agc_reset(0);
         uint32_t mask = a0 ? (a0 & 0x0fu) : g_mbox.ant_mask;
         uint8_t steps[4];
         for (unsigned a = 0u; a < 4u; a++) steps[a] = (uint8_t)((a1 >> (a << 3)) & 0xffu);
@@ -310,6 +374,7 @@ int main(void)
             if (cur_sf != g_prev_sf) {
                 g_prev_sf = cur_sf;
                 tx_on_1khz_tick(&g_mbox);
+                if (g_mbox.state == FPVOS_L1C_STATE_RUNNING) agc_on_1khz_tick();
             }
             tx_poll_completion(&g_mbox);
         }
