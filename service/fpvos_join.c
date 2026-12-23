@@ -1234,8 +1234,8 @@ static void join_rxdfe_report(void) {
                r.dc_bypass ? "bypassed" : "on", r.dc_i, r.dc_q,
                r.iq_bypass == 3u ? "bypassed" : r.iq_bypass ? "half on" : "on",
                r.g0, r.g1, r.iq_mode, r.c00, r.c01, r.c10, r.c11, r.coeff);
-        printf("join: rxdfe path %u: w5=%08x w6=%08x w7=%08x w8=%08x w9=%08x w10=%08x w11=%08x w12=%08x w13=%08x w32=%08x\n",
-               p, d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[32]);
+        printf("join: rxdfe path %u: w5=%08x w6=%08x w7=%08x w8=%08x w9=%08x w10=%08x w11=%08x w12=%08x w13=%08x w32=%08x w39=%08x\n",
+               p, d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[32], d[39]);
     }
     if (s2_bridge_read_shm((uint32_t)TG_S2DSP_L1C_CARRIER_STATE_AXI, st, sizeof st, 1000) != 0 ||
         s2_bridge_read_shm((uint32_t)TG_S2DSP_L1C_CARRIER_DC_AXI, &dcw, sizeof dcw, 1000) != 0) goto fail;

@@ -20,6 +20,7 @@
  */
 #include <stdint.h>
 
+#include "../../include/fpvos_rxdfe.h"
 #include "../../include/fpvos_tx_sched.h"
 #if defined(__has_include)
 #if __has_include("../../gen/tg_fpvos_contract.h")
@@ -44,6 +45,12 @@
 #ifndef TG_S2DSP_TXDFE_TAIL_TICKS
 #define TG_S2DSP_TXDFE_TAIL_TICKS   8192
 #endif
+#ifndef TG_S2DSP_L1C_RXDFE_DESC_AXI
+#define TG_S2DSP_L1C_RXDFE_DESC_AXI 0x7120ec80u
+#endif
+#ifndef TG_S2DSP_L1C_RXDFE_IDX_AXI
+#define TG_S2DSP_L1C_RXDFE_IDX_AXI  0x71200704u
+#endif
 
 typedef void (*fn_dsp_ipc_send_t)(void *msg);
 typedef void (*fn_rfc_commit_t)(void *req);
@@ -65,6 +72,8 @@ typedef int  (*fn_rxdfe_commit_t)(uint32_t path, void *cfg, void *desc);
 #define L1C_IPC_MSG_C44C        0x0000c44cu
 #define L1C_DTCM_CUR_NF         0x20048f7cu
 #define L1C_DTCM_RFIC0_CH_CACHE 0x200360bcu
+#define L1C_RXDFE_DESC_DTCM     ((uint32_t)TG_S2DSP_L1C_RXDFE_DESC_AXI - 0x51200000u)
+#define L1C_RXDFE_IDX_DTCM      ((uint32_t)TG_S2DSP_L1C_RXDFE_IDX_AXI  - 0x51200000u)
 #define RXDFE_POOL_MIN          0x73200000u
 #define RXDFE_POOL_MAX          0x73270000u
 
@@ -674,6 +683,7 @@ int fpvos_l1c_rxdfe_body(uint32_t path, void *cfg, void *desc) {
     struct fpvos_l1c_shm *st = L1C_SHM;
     shm_ensure_init(st);
     st->rxdfe_calls++;
+    uint32_t want4 = 0u;
     if (cfg != 0 && desc != 0) {
         const uint8_t *c = (const uint8_t *)cfg;
         volatile uint32_t *d = (volatile uint32_t *)desc;
@@ -689,17 +699,27 @@ int fpvos_l1c_rxdfe_body(uint32_t path, void *cfg, void *desc) {
                 d[0]  = (96u << 17) | (6u << 13) | 96u;
                 d[1]  = 0x100a0000u;
                 d[32] = 0x2c1b6db6u; /* 247 MHz / 16 / 11.2 MHz, times 2^29 */
-                /* Native 4x8-bit post-ChFIR packing ({I0,Q0,I1,Q1,I2,Q2,I3,Q3} = 8 B/sample, identical
-                 * 89,600 B/block ring footprint). Stock d[24]/d[7] shifts yield int8 = int12 >> 4,
-                 * landing the 52..59 dB fpvos_rx_gain window cleanly at 18..39 LSB RMS with 0% clip. */
-                if (st->rx_4ant == FIQ_MAGIC) {
-                    d[39] = (d[39] & ~0xffu) | 0x30u | ((path & 3u) << 2);
-                }
+                if (st->rx_4ant == FIQ_MAGIC) want4 = 1u;
             }
         }
         st->rxdfe_desc1c = d[0x1cu / 4u];
     }
-    return STOCK_L1C_RXDFE_COMMIT(path, cfg, desc);
+    int r = STOCK_L1C_RXDFE_COMMIT(path, cfg, desc);
+    /* STOCK_L1C_RXDFE_COMMIT rewrites d[39] in the live DTCM descriptor ring from L1C_RXDFE_DUMP_CTL (16-bit
+     * 0x31/0x39). Convert the just-committed slot to native 4x8-bit post-ChFIR packing (0x30 | path<<2) right
+     * after commit, 1-2 ms before RXDFE hardware executes it, preserving upper tag/seq and leaving dump off
+     * untouched when dump is disabled. */
+    if (want4 && path < 4u) {
+        uint32_t next = ((const volatile uint16_t *)(uintptr_t)L1C_RXDFE_IDX_DTCM)[path];
+        volatile uint32_t *slot = (volatile uint32_t *)(uintptr_t)(L1C_RXDFE_DESC_DTCM +
+                                                                   fpvos_rxdfe_last_off(path, next));
+        volatile uint32_t *d = (volatile uint32_t *)desc;
+        uint32_t tag = 0x30u | (path << 2);
+        if ((slot[39] & 0xffu) != 0u) slot[39] = (slot[39] & ~0xffu) | tag;
+        if ((d[39] & 0xffu) != 0u) d[39] = (d[39] & ~0xffu) | tag;
+        dsb_sy();
+    }
+    return r;
 }
 
 __attribute__((noinline, used, minsize))
