@@ -539,12 +539,8 @@ static enum fpvos_l1c_status rfic_start_band4(uint32_t ant_mask, uint32_t nf,
     uint32_t mask = ant_mask & 0x0fu;
     if (mask == 0u) return FPVOS_L1C_BAD_ARG;
 
-    /* Compute external 5.8 GHz FEM RX LNA GPIOs (keep Bank 1 = 0x4b-compatible RX bits for active ants). */
-    uint32_t b1 = 0u, b2 = 0u;
-    if (mask & 0x01u) b1 |= 0x10u;
-    if (mask & 0x02u) b1 |= 0x80u;
-    if (mask & 0x04u) b1 |= 0x08u;
-    if (mask & 0x08u) b1 |= 0x40u;
+    /* Compute external 5.8 GHz FEM RX LNA GPIOs (Goggles 3 Band-4 all-RX = 0x4b; zero TX PA bits!). */
+    uint32_t b1 = 0x4bu, b2 = 0u;
     if (mask & 0x03u) b2 |= 0x02u;
     if (mask & 0x0cu) b2 |= 0x01u;
     g_fem_rx_b1 = b1;

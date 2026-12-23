@@ -432,6 +432,9 @@ static void tx_poll_sched(volatile struct fpvos_l1c_mbox *mb)
         g_tx_slot          = k;
         g_tx_from_sched    = 1u;
         g_tx_active        = 1u;
+    } else {
+        sc->done++;
+        mb->tx_done++;
     }
 
     fpvos_sched_advance(&tx, &frac, sc->period_q8);

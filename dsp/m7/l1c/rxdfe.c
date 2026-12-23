@@ -67,6 +67,7 @@ static uint32_t g_rx_submitted[RXDFE_NUM_LANES];
 static uint32_t g_rx_seq[RXDFE_NUM_LANES];
 static uint32_t g_rx_fiq_rd_blk;
 static int      g_rx_timer_started;
+static void rxdfe_stop(void);
 
 static const uint32_t k_rxdfe_template[RXDFE_DESC_WORDS] = {
     0x0140e090u, 0x100e0000u, 0x00000000u, 0x00000000u,
@@ -209,11 +210,8 @@ static void rxdfe_fire_start_seq(uint32_t ant_mask)
     S2_REG32(MDM_SEQ0_CTRL + 0x14u) = 0u;
     S2_REG32(MDM_CLK_BASE + 0x04u) &= ~1u;
 
-    uint32_t fem_b1 = 0u, fem_b2 = 0u;
-    if (ant_mask & 0x01u) fem_b1 |= 0x10u;
-    if (ant_mask & 0x02u) fem_b1 |= 0x80u;
-    if (ant_mask & 0x04u) fem_b1 |= 0x08u;
-    if (ant_mask & 0x08u) fem_b1 |= 0x40u;
+    /* Goggles 3 Band-4 all-RX FEM Bank 1 = 0x4b (bits 0,1,3,6 = ANT0..3 RX LNA; zero TX PA bits!). */
+    uint32_t fem_b1 = 0x4bu, fem_b2 = 0u;
     if (ant_mask & 0x03u) fem_b2 |= 0x02u;
     if (ant_mask & 0x0cu) fem_b2 |= 0x01u;
 
@@ -344,27 +342,12 @@ static enum fpvos_l1c_status rxdfe_start(uint32_t ant_mask, uint32_t rate_mode,
 
 static void rxdfe_switch_rate_live(uint32_t rate_mode, uint32_t custom_step)
 {
-    struct fpvos_l1c_rxdfe_cfg rc;
-    if (g_rx_active_mask == 0u || fpvos_l1c_rate_params(rate_mode, &rc) != 0) return;
-    uint32_t step = custom_step ? custom_step : rc.d32;
-    g_rx_rate_mode   = rate_mode;
-    g_rx_resamp_step = step;
-    g_rx_block_bytes = rc.block_bytes;
-    g_rx_ring_len    = rc.block_bytes * rc.ring_blocks;
-    for (unsigned lane = 0u; lane < RXDFE_NUM_LANES; lane++) {
-        if (!(g_rx_active_mask & (1u << lane))) continue;
-        for (uint32_t s = 0u; s < RXDFE_DESC_SLOTS; s++) {
-            uint32_t *d = g_rx_desc_ring[lane][s];
-            d[0]  = rc.d0;
-            d[1]  = rc.d1;
-            d[6]  = rc.d6;
-            d[7]  = rc.d7;
-            d[32] = step;
-            d[35] = rc.d35;
-        }
-    }
-    cm7_dsb();
-    rxdfe_strobe_boundary();
+    uint32_t mask = g_rx_active_mask;
+    uint32_t nco  = g_rx_nco_step;
+    if (mask == 0u) return;
+    /* Sparrow2 RXDFE requires a clean lane reset to reload d[0]/d[1]/d[32] sample-rate geometry. */
+    rxdfe_stop();
+    (void)rxdfe_start(mask, rate_mode, nco, custom_step);
 }
 
 static void rxdfe_poll(uint32_t done_out[4], uint32_t *dma_cursor)

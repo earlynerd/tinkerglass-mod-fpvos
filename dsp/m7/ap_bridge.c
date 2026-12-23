@@ -1831,7 +1831,8 @@ static void fpvos_ap_task(void *arg) {
                             RX_RATE2 = FIQ_MAGIC;
                             __asm__ volatile("dsb sy" ::: "memory");
                             iq_ring_stop(dump);
-                            VTASK_DELAY(4u);
+                            if (l1c_lite_on()) (void)l1c_lite_rpc(FPVOS_L1C_CMD_SET_RATE, FPVOS_L1C_RATE_11M2, 0u, 0u);
+                            else VTASK_DELAY(4u);
                             g_rr_fast = 1u;
                             ring_begin(dump, ant_sel);
                             g_rr_seq += 16u; /* the host goes by the time stamps */
