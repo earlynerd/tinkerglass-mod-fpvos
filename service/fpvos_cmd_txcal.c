@@ -491,7 +491,8 @@ int cmd_tx_cal(int argc, char **argv) {
     if (n_shots > TXCAL_MAX_SHOTS) n_shots = TXCAL_MAX_SHOTS;
 
     size_t ap_len = 0, l1c_len = 0;
-    uint8_t *ap_hook  = load_asset_file("fpvos_ap_hook.bin", 24576u, &ap_len);
+    int ap_standalone = 1;
+    uint8_t *ap_hook  = fpvos_load_ap_image(&ap_len, &ap_standalone);
     uint8_t *l1c_hook = load_asset_file("fpvos_l1c_hook.bin", 4096u, &l1c_len);
     if (!ap_hook || !l1c_hook) {
         free(ap_hook);
@@ -501,6 +502,7 @@ int cmd_tx_cal(int argc, char **argv) {
     s2_load_plan plan = {
         .ap_hook         = ap_hook,
         .ap_hook_len     = ap_len,
+        .ap_standalone   = ap_standalone,
         .l1c_hook        = l1c_hook,
         .l1c_hook_len    = l1c_len,
         .widen_5g_band   = 1,

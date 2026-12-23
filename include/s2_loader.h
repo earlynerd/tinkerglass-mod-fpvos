@@ -21,8 +21,9 @@ extern "C" {
 #endif
 
 typedef struct {
-    const uint8_t *ap_hook;           /* optional AP M7 volatile hook (NULL to skip) */
+    const uint8_t *ap_hook;           /* optional AP M7 volatile image (NULL to skip) */
     size_t         ap_hook_len;
+    int            ap_standalone;     /* nonzero: standalone bare-metal AP @ 0x400 (no stock ap.img) */
     const uint8_t *l1c_hook;          /* optional L1C M7 volatile hook @ 0x73069000 (NULL to skip) */
     size_t         l1c_hook_len;
     int            widen_5g_band;     /* nonzero: widen 5 GHz RFIC table to 5470..5970 MHz */
@@ -193,6 +194,7 @@ int s2_bridge_stream_fiq(uint32_t ant_select, uint32_t n_frames,
 #define S2_FIQ_COMB_EXCL_OFF 61628u /* 1 word: 4-bit clipping-excluded antenna mask */
 #define S2_FIQ_DXPROF_OFF    61568u /* 8 AP duplex profiling words (empty DEV_READs, idle ms, frames) */
 #define S2_DUPLEX_MAX_FRAMES 65535u
+#define S2_DUPLEX_CONTINUOUS 0xffffffffu /* unlimited continuous duplex streaming (standalone DWC3 AP) */
 #define S2_DUPLEX_MAX_CHUNK  16384u
 
 typedef struct {
@@ -254,14 +256,17 @@ typedef struct {
 /* Return 1 with *pkt filled to send one host packet now, 0 if nothing to send. */
 typedef int (*s2_duplex_pull_cb)(void *ctx, s2_duplex_pkt *pkt);
 
-/* Like s2_bridge_stream_fiq_cb (n_frames <= S2_DUPLEX_MAX_FRAMES), while sending host packets
- * from `pull` on bulk-OUT (one in flight at a time) for the AP to apply between frames. */
+/* Like s2_bridge_stream_fiq_cb (n_frames <= S2_DUPLEX_MAX_FRAMES, or S2_DUPLEX_CONTINUOUS on
+ * standalone DWC3 AP for unlimited continuous streaming without 65 s epoch restarts), while sending
+ * host packets from `pull` on bulk-OUT for the AP to apply between frames. */
 int s2_bridge_stream_duplex(uint32_t ant_select, uint32_t n_frames,
                             s2_fiq_slot_cb cb, void *ctx,
                             s2_duplex_pull_cb pull, void *pull_ctx,
                             const volatile int *stop,
                             uint32_t *out_frames, int timeout_ms);
 
+/* Returns 1 if the active Sparrow2 bridge is standalone DWC3 AP (1209:5332), 0 if stock ap.img. */
+int s2_bridge_is_standalone(void);
 /* Stop dji_sdrs_agent, reset Sparrow2, stage stock firmware + volatile plan, and start.
  * Refuses to patch if expected fw 01.00.1600 words do not match. Returns 0 on success. */
 int s2_radio_load_volatile(const s2_load_plan *plan, const volatile int *stop_flag);

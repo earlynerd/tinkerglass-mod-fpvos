@@ -1534,7 +1534,8 @@ int cmd_join(int argc, char **argv) {
     int mem_ok = c->burst && c->rxq;
 
     size_t ap_len = 0, l1c_len = 0;
-    uint8_t *ap_hook = mem_ok ? load_asset_file("fpvos_ap_hook.bin", 24576u, &ap_len) : NULL;
+    int ap_standalone = 1;
+    uint8_t *ap_hook = mem_ok ? fpvos_load_ap_image(&ap_len, &ap_standalone) : NULL;
     uint8_t *l1c_hook = mem_ok ? load_asset_file("fpvos_l1c_hook.bin", 4096u, &l1c_len) : NULL;
     int loaded = 0;
     pthread_t rx_thr, au_thr;
@@ -1545,6 +1546,7 @@ int cmd_join(int argc, char **argv) {
         memset(&plan, 0, sizeof plan);
         plan.ap_hook = ap_hook;
         plan.ap_hook_len = ap_len;
+        plan.ap_standalone = ap_standalone;
         plan.l1c_hook = l1c_hook;
         plan.l1c_hook_len = l1c_len;
         plan.widen_5g_band = 1;
@@ -1729,7 +1731,7 @@ int cmd_join(int argc, char **argv) {
     c->gain_down = fe.rx_mute ? S2_RXGAIN_AUTO : 0u; /* the bridge would take our replies for the air unit */
     c->gain_req = !c->free_run;
     int stream_ok = cfg_ok;
-    uint32_t epoch_frames = JOIN_EPOCH_FRAMES;
+    uint32_t epoch_frames = ap_standalone ? S2_DUPLEX_CONTINUOUS : JOIN_EPOCH_FRAMES;
     const char *ef = getenv("FPVOS_JOIN_EPOCH"); /* bench: short epochs to exercise the restart */
     if (ef && strtoul(ef, NULL, 0) >= 500u && strtoul(ef, NULL, 0) <= JOIN_EPOCH_FRAMES)
         epoch_frames = (uint32_t)strtoul(ef, NULL, 0);
@@ -1784,8 +1786,11 @@ int cmd_join(int argc, char **argv) {
         c->use_bins = ddc_f ? FPVOS_RX_WORDS : FPVOS_RX_SAMPLES;
         fpvos_rx_use_bins(c->rx, c->use_bins);
         pthread_mutex_unlock(&c->rx_mu);
+        const int stream_timeout_ms = (epoch_frames == S2_DUPLEX_CONTINUOUS)
+                                    ? 5000
+                                    : (int)(epoch_frames * 2u + 5000u);
         int sr = s2_bridge_stream_duplex(ant | stream_f | ddc_f, epoch_frames, join_fiq_cb, c, join_pull_cb, c,
-                                         &g_stop, &got, (int)(epoch_frames * 2u + 5000u));
+                                         &g_stop, &got, stream_timeout_ms);
         rt.sched_priority = 0;
         (void)sched_setscheduler(0, SCHED_OTHER, &rt);
         epochs++;
