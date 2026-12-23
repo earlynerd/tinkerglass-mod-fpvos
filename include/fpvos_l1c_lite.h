@@ -437,6 +437,14 @@ static inline uint32_t fpvos_l1c_mean_power_iq8(uint64_t sum128) {
     return (mean >= FPVOS_L1C_RX_POWER_MAX) ? FPVOS_L1C_RX_POWER_MAX : (uint32_t)mean;
 }
 
+/* Convert one fpvos_comb_cov quarter power (sum of 1408 DC-removed samples' I^2+Q^2 / 16)
+ * into 12-bit mean I^2+Q^2 (1408 / 16 = 88; saturated at FPVOS_L1C_RX_POWER_MAX). */
+static inline uint32_t fpvos_l1c_comb_cov_power(int32_t p_quarter) {
+    if (p_quarter <= 0) return 0u;
+    uint32_t pwr = (uint32_t)p_quarter / 88u;
+    return (pwr >= FPVOS_L1C_RX_POWER_MAX) ? FPVOS_L1C_RX_POWER_MAX : pwr;
+}
+
 /* 64-tap raised-cosine TX burst ramp taper (11-bit unsigned, 0x7ff down to 0x000) for
  * TXDFE2's hardware ramp RAM (0x52089f00): round(2047 * 0.5 * (1 + cos(pi * i / 63))). */
 static inline uint32_t fpvos_l1c_tx_ramp_tap(uint32_t i) {

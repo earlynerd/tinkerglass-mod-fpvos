@@ -231,6 +231,11 @@ static void test_txdfe_flush_rfc_and_safety(void) {
     CHECK(fpvos_l1c_mean_power_iq8(0u) == 0u);
     CHECK(fpvos_l1c_mean_power_iq8(128ull * fpvos_l1c_iq8_pwr_sample(127, 127)) == 8258048u);
     CHECK(fpvos_l1c_mean_power_iq8(128ull * fpvos_l1c_iq8_pwr_sample(-128, -128)) == FPVOS_L1C_RX_POWER_MAX);
+    CHECK(fpvos_l1c_comb_cov_power(-100) == 0u);
+    CHECK(fpvos_l1c_comb_cov_power(0) == 0u);
+    CHECK(fpvos_l1c_comb_cov_power(88 * 158000) == 158000u);
+    CHECK(fpvos_l1c_comb_cov_power(88 * 8380418) == FPVOS_L1C_RX_POWER_MAX);
+    CHECK(fpvos_l1c_comb_cov_power(0x7fffffff) == FPVOS_L1C_RX_POWER_MAX);
 
     /* TXDFE2 64-tap raised-cosine ramp LUT: monotonic 0x7ff -> 0x000, symmetric */
     CHECK(fpvos_l1c_tx_ramp_tap(0u) == 0x7ffu);

@@ -32,10 +32,8 @@ static uint32_t g_prev_sf;
 static uint32_t g_cur_lpf_mult;
 static int      g_has_tuned;
 static uint8_t  g_agc_auto;
-static uint8_t  g_agc_hold_ms;
-static uint8_t  g_agc_ms[4];
+static uint8_t  g_agc_hold_ticks;
 static uint8_t  g_agc_quiet[4];
-static uint32_t g_agc_peak[4];
 
 #define FPVOS_L1C_AGC_MAX_STEP 40u /* -35 dB floor for pre-lock AGC (genuine IQ_RING power) */
 
@@ -55,20 +53,18 @@ static void sync_gain_mbox(void)
 
 static void agc_reset(int enable)
 {
-    g_agc_auto    = enable ? 1u : 0u;
-    g_agc_hold_ms = enable ? 12u : 0u; /* skip 12 ms RXDFE lane-reset power transients */
-    for (unsigned a = 0u; a < 4u; a++) {
-        g_agc_ms[a]    = 0u;
-        g_agc_quiet[a] = 0u;
-        g_agc_peak[a]  = 0u;
-    }
+    g_agc_auto       = enable ? 1u : 0u;
+    g_agc_hold_ticks = enable ? 2u : 0u; /* skip 2 x 8 ms = 16 ms lane-reset transients */
+    for (unsigned a = 0u; a < 4u; a++) g_agc_quiet[a] = 0u;
 }
 
-static void agc_on_1khz_tick(void)
+/* Pre-lock AGC runs at 125 Hz (every 8 ms) ONLY while g_agc_auto != 0 (before AP takes
+ * gain ownership via CMD_SET_GAIN_STEPS), eliminating L1C SHARERAM contention during RX. */
+static void agc_on_8ms_tick(void)
 {
     uint32_t mask = g_mbox.ant_mask & 0x0fu;
     if (!g_agc_auto || g_tx_active || mask == 0u) return;
-    if (g_agc_hold_ms > 0u) { g_agc_hold_ms--; return; }
+    if (g_agc_hold_ticks > 0u) { g_agc_hold_ticks--; return; }
     uint8_t steps[4];
     uint32_t changed = 0u;
     for (unsigned a = 0u; a < 4u; a++) {
@@ -79,22 +75,15 @@ static void agc_on_1khz_tick(void)
             uint32_t nxt = (uint32_t)steps[a] + 4u; /* fast -8 dB clip recovery */
             if (nxt > FPVOS_L1C_AGC_MAX_STEP) nxt = FPVOS_L1C_AGC_MAX_STEP;
             if (nxt != steps[a]) { steps[a] = (uint8_t)nxt; changed |= (1u << a); }
-            g_agc_ms[a] = 0u; g_agc_peak[a] = 0u; g_agc_quiet[a] = 0u;
-            continue;
-        }
-        if (pwr > g_agc_peak[a]) g_agc_peak[a] = pwr;
-        if (++g_agc_ms[a] < FPVOS_GAIN_LOOK) continue;
-        uint32_t pk = g_agc_peak[a];
-        g_agc_ms[a]   = 0u;
-        g_agc_peak[a] = 0u;
-        if (pk > FPVOS_GAIN_HIGH) {
+            g_agc_quiet[a] = 0u;
+        } else if (pwr > FPVOS_GAIN_HIGH) {
             g_agc_quiet[a] = 0u;
             uint32_t nxt = steps[a];
-            for (uint32_t p = pk; p > FPVOS_GAIN_TARGET && nxt < FPVOS_L1C_AGC_MAX_STEP; p = (p / 8u) * 5u) {
+            for (uint32_t p = pwr; p > FPVOS_GAIN_TARGET && nxt < FPVOS_L1C_AGC_MAX_STEP; p = (p / 8u) * 5u) {
                 nxt++;
             }
             if (nxt != steps[a]) { steps[a] = (uint8_t)nxt; changed |= (1u << a); }
-        } else if (pk < FPVOS_GAIN_LOW) {
+        } else if (pwr < FPVOS_GAIN_LOW) {
             if (++g_agc_quiet[a] >= 4u) {
                 g_agc_quiet[a] = 0u;
                 if (steps[a] > 0u) { steps[a]--; changed |= (1u << a); }
@@ -383,11 +372,16 @@ int main(void)
                 if (tx_touched) {
                     for (unsigned a = 0u; a < 4u; a++) g_mbox.rx_power[a] = 0u;
                     g_tx_seen_in_ms = g_tx_active ? 1u : 0u;
-                } else if (g_mbox.state == FPVOS_L1C_STATE_RUNNING) {
-                    rxdfe_measure_power(g_mbox.rx_power);
                 }
                 tx_on_1khz_tick(&g_mbox);
-                if (g_mbox.state == FPVOS_L1C_STATE_RUNNING && !tx_touched) agc_on_1khz_tick();
+                /* Only read IQ_RING on L1C every 8 ms during initial pre-lock AGC (g_agc_auto != 0).
+                 * Once AP takes gain control (g_agc_auto == 0), L1C makes zero IQ_RING reads so
+                 * DUMP_DMA has zero SHARERAM arbiter contention. */
+                if (g_agc_auto && g_mbox.state == FPVOS_L1C_STATE_RUNNING &&
+                    !tx_touched && (cur_sf & 7u) == 0u) {
+                    rxdfe_measure_power(g_mbox.rx_power);
+                    agc_on_8ms_tick();
+                }
             }
             tx_poll_completion(&g_mbox);
         }

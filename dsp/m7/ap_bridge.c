@@ -537,6 +537,7 @@ static int dx_read(void *dev, void *dst, uint32_t len, uint32_t k) {
 
 static fpvos_reply_loop g_loop;
 static uint32_t g_say, g_make, g_make_seq, g_make_sym; /* the order arriving; a reply is being made, which, its next symbol */
+static uint32_t g_lite_pwr[2];
 
 static void duplex_reset(void) {
     g_make = 0u;
@@ -547,6 +548,7 @@ static void duplex_reset(void) {
     g_seek.good = 0;
     g_dx_hold = g_dx_hold_addr = g_dx_hold_len = 0u;
     g_dx_nb_fallback = 0u;
+    g_lite_pwr[0] = g_lite_pwr[1] = 0u;
     for (uint32_t i = 0u; i < 8u; i++) g_dx_prof[i] = 0u;
 }
 
@@ -671,10 +673,8 @@ static void rxgain_keep(void) {
     const uint32_t ours = g_rr_fast && SCHED->enable == FPVOS_SCHED_MAGIC &&
                           !fpvos_sched_clear(mid, SCHED->next_tx, SCHED->period_q8, SCHED->burst_ticks, RXGAIN_OURS);
     const int lite = l1c_lite_on();
-    const volatile struct fpvos_l1c_mbox *mb =
-        (const volatile struct fpvos_l1c_mbox *)(uintptr_t)TG_S2DSP_L1C_DTCM_GLOBAL;
     for (uint32_t a = 0u; g_rxg_fix == RXGAIN_AUTO && g_rxg_on && a < 2u; a++) {
-        uint32_t pwr = ours ? 0u : (lite ? mb->rx_power[a] : REG32(RXDFE_POWER(a)));
+        uint32_t pwr = lite ? g_lite_pwr[a] : (ours ? 0u : REG32(RXDFE_POWER(a)));
         if (fpvos_rx_gain_ms(&g_rxg[a], pwr)) g_rxg_due = 1u;
     }
     if (!lite && g_rxg_on && ++g_rxg_n % RXGAIN_EVERY == 0u) g_rxg_due = 1u;
@@ -934,6 +934,15 @@ static uint32_t comb_block(uint32_t src) {
         fpvos_comb_read(raw[k], &r[k]);
         if (block_has_reply(k * 30720u, 30720u)) deaf |= 1u << k;
     }
+    for (uint32_t a = 0u; a < 2u; a++) {
+        uint32_t acc = 0u, cnt = 0u;
+        for (uint32_t k = 0u; k < FPVOS_COMB_PARTS; k++) {
+            if (deaf & (1u << k)) continue;
+            acc += fpvos_l1c_comb_cov_power(r[k].p[a]);
+            cnt++;
+        }
+        g_lite_pwr[a] = cnt ? (acc / cnt) : 0u;
+    }
     if (g_bins_words && g_bins.on && g_track.taken && !g_track.missed) {
         const int32_t period = g_bins.period / FPVOS_BINS_ONE;
         from = fpvos_track_mod(g_bins.pos / FPVOS_BINS_ONE - 16, period);
@@ -1105,8 +1114,23 @@ static uint32_t ring_fill_slot(uint32_t b0, uint32_t b1, uint32_t src, uint32_t 
     const int lite = l1c_lite_on();
     const volatile struct fpvos_l1c_mbox *mb =
         (const volatile struct fpvos_l1c_mbox *)(uintptr_t)TG_S2DSP_L1C_DTCM_GLOBAL;
+    if (lite && !g_comb_on) {
+        if (block_has_reply(0u, 122880u)) {
+            g_lite_pwr[0] = g_lite_pwr[1] = 0u;
+        } else {
+            uint64_t s0 = 0u, s1 = 0u;
+            uint32_t st = (RING_BLOCK / 32u) & ~7u;
+            for (uint32_t k = 0u; k < 32u; k++) {
+                const volatile int16_t *p = (const volatile int16_t *)(uintptr_t)(src + k * st);
+                s0 += fpvos_l1c_iq16_pwr_sample(p[0], p[1]);
+                s1 += fpvos_l1c_iq16_pwr_sample(p[2], p[3]);
+            }
+            g_lite_pwr[0] = fpvos_l1c_mean_power_iq16(s0 << 2);
+            g_lite_pwr[1] = fpvos_l1c_mean_power_iq16(s1 << 2);
+        }
+    }
     for (uint32_t i = 0u; i < 4u; i++) {
-        h[12u + i] = lite ? mb->rx_power[i] : REG32(RXDFE_POWER(i));
+        h[12u + i] = lite ? (i < 2u ? g_lite_pwr[i] : mb->rx_power[i]) : REG32(RXDFE_POWER(i));
     }
     h[8] = g_rr_ptr;
     h[9] = g_rr_bb;
