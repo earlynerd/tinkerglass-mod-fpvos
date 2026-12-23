@@ -502,6 +502,38 @@ static void search_hold(void) {
     }
 }
 
+/* Align all 4 Band-2 (5.8 GHz) RXDFE paths to mode 2 so multi-antenna RXDFE packing
+ * produces clean, zero-skew 8 B/sample records (same delay: [c0,c1,c2,c3] -> [0,c0,c1,c2+c3]).
+ * Must run BEFORE search_hold() and let 2 unheld windows close so L1C prepares new windows with mode 2. */
+#define L1C_CAL_MODE(a)   ((uint32_t)TG_S2DSP_L1C_RXDFE_CAL_TABLE_AXI + 2u * 0x70u + (a) * 0x1cu)
+#define L1C_CAL_RESULT(a) ((uint32_t)TG_S2DSP_L1C_IQ_CAL_SHM + 2u * 0x120u + (a) * 0x24u)
+static uint32_t cal_align(void) {
+    uint32_t changed = 0u;
+    for (uint32_t i = 0u; i < 4u; i++) {
+        const uint32_t e = REG32(L1C_CAL_MODE(i));
+        if ((e & 0xffffu) || ((e >> 16) & 0xffu) != 3u) continue;
+        const uint32_t w1 = REG32(L1C_CAL_MODE(i) + 4u), w2 = REG32(L1C_CAL_MODE(i) + 8u);
+        const int32_t c0 = (int16_t)(w1 & 0xffffu), c1 = (int16_t)(w1 >> 16),
+                      c2 = (int16_t)(w2 & 0xffffu), c3 = (int16_t)(w2 >> 16);
+        const int32_t t3 = c2 + c3;
+        if (t3 > 511 || t3 < -512) continue;
+        const uint32_t r = L1C_CAL_RESULT(i);
+        if ((REG32(r + 0x90u) & 0xffu) == 3u && REG32(r + 0xb0u)) {
+            REG32(r + 0x90u) = (REG32(r + 0x90u) & ~0xffu) | 2u;
+            REG32(r + 0x94u) = 0u;
+            REG32(r + 0x98u) = (uint32_t)c0;
+            REG32(r + 0x9cu) = (uint32_t)c1;
+            REG32(r + 0xa0u) = (uint32_t)t3;
+        }
+        REG32(L1C_CAL_MODE(i) + 4u) = (uint32_t)c0 << 16;
+        REG32(L1C_CAL_MODE(i) + 8u) = ((uint32_t)c1 & 0xffffu) | ((uint32_t)t3 << 16);
+        REG32(L1C_CAL_MODE(i)) = (e & ~0xff0000u) | (2u << 16);
+        changed = 1u;
+    }
+    if (changed) cm7_dsb();
+    return changed;
+}
+
 static uint32_t tune_5g(uint32_t nf, uint32_t bw_arg, uint32_t *out_ms) {
     uint32_t bw = bw_arg & 0xffu;
     uint32_t do_hold = (bw_arg & 0x100u) ? 0u : 1u;
@@ -510,9 +542,11 @@ static uint32_t tune_5g(uint32_t nf, uint32_t bw_arg, uint32_t *out_ms) {
     REG32(L1C_CTRL_BASE + 8u) = 0u;
     REG32(L1C_CTRL_BASE + 0x90u) = 0u;
     cm7_dsb();
+    uint32_t win_old = cal_align() ? 2u : 0u;
     if (REG32(L1C_RX_COUNT) == L1C_RX_COUNT_STOCK) {
         REG32(L1C_RX_COUNT) = L1C_RX_COUNT_ALL;
         cm7_dsb();
+        win_old = 2u;
     }
 
     uint32_t bw_hi = (bw == 4u || bw == 5u) ? (bw << 16) : (REG32(G3_SCAN_SLOT0_A) & 0xffff0000u);
@@ -535,18 +569,22 @@ static uint32_t tune_5g(uint32_t nf, uint32_t bw_arg, uint32_t *out_ms) {
         ap_delay_ms(1u);
     }
     if (cur == nf) {
+        if (cal_align()) win_old = 2u;
         REG32(L1C_CTRL_BASE + 8u) = nf;
         cm7_dsb();
         ap_delay_ms(35u);
-        if (do_hold) {
-            uint32_t last_t = REG32(RXDFE_TICKS(0u)), run = 0u;
-            for (uint32_t w = 0u; w < 150u && run < 3u; w++) {
+        if (win_old || do_hold) {
+            /* Wait for 2 unheld windows to close after cal_align()/RX_COUNT change (RXDFE_TICKS(0)
+             * standing still >= 3 ms) and 3 consecutive active ms before holding. */
+            uint32_t last_t = REG32(RXDFE_TICKS(0u)), still = 0u, run = 0u;
+            uint32_t lim = win_old ? 400u : 150u;
+            for (uint32_t w = 0u; w < lim && (win_old || run < 3u); w++) {
                 ap_delay_ms(1u);
                 uint32_t t = REG32(RXDFE_TICKS(0u));
-                if (t != last_t) { run++; last_t = t; }
-                else run = 0u;
+                if (t != last_t) { run++; still = 0u; last_t = t; }
+                else { run = 0u; if (++still == 3u && win_old) win_old--; }
             }
-            if (run >= 3u) search_hold();
+            if (do_hold && run >= 3u) search_hold();
         }
     }
     if (out_ms) *out_ms = ms;
