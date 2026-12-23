@@ -677,7 +677,7 @@ static void rxgain_keep(void) {
         uint32_t pwr = ours ? 0u : (lite ? mb->rx_power[a] : REG32(RXDFE_POWER(a)));
         if (fpvos_rx_gain_ms(&g_rxg[a], pwr)) g_rxg_due = 1u;
     }
-    if (g_rxg_on && ++g_rxg_n % RXGAIN_EVERY == 0u) g_rxg_due = 1u;
+    if (!lite && g_rxg_on && ++g_rxg_n % RXGAIN_EVERY == 0u) g_rxg_due = 1u;
     if (!g_rxg_due || g_rxg_err >= 16u) return;
     const uint32_t now = fpvos_sched_lin(REG32(BB_TIMER_0));
     if (!fpvos_sched_spi0_free(now, SCHED->next_tx, SCHED->period_q8, SCHED->burst_ticks)) return;

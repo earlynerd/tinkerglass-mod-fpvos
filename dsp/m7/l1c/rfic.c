@@ -613,10 +613,20 @@ static enum fpvos_l1c_status rfic_set_gain_steps(uint32_t ant_mask, const uint8_
     for (uint32_t port = 0u; port < 2u; port++) {
         uint32_t pm = (ant_mask >> (port * 2u)) & 0x03u;
         if (!pm) continue;
+        uint32_t dirty = 0u;
+        for (uint32_t ch = 0u; ch < 2u; ch++) {
+            if (!(pm & (1u << ch))) continue;
+            uint32_t ant = port * 2u + ch;
+            uint32_t s = steps[ant];
+            if (s >= FPVOS_L1C_GAIN_STEPS) s = FPVOS_L1C_GAIN_STEPS - 1u;
+            uint8_t gb = fpvos_l1c_gain_lut_byte(s);
+            if (g_gain_idx[ant] != (uint8_t)s || g_gain_byte[ant] != gb) dirty |= (1u << ch);
+        }
+        if (!dirty) continue;
         struct rfic_spi_port spi = rfic_init_port(port);
         if (!rfic_spi_write(&spi, 0x7cu, 0x00u)) return FPVOS_L1C_TIMEOUT;
         for (uint32_t ch = 0u; ch < 2u; ch++) {
-            if (!(pm & (1u << ch))) continue;
+            if (!(dirty & (1u << ch))) continue;
             uint32_t ant = port * 2u + ch;
             uint32_t s = steps[ant];
             if (s >= FPVOS_L1C_GAIN_STEPS) s = FPVOS_L1C_GAIN_STEPS - 1u;
