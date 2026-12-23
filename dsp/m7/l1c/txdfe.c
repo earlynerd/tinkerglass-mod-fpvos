@@ -197,7 +197,7 @@ static void tx_on_1khz_tick(volatile struct fpvos_l1c_mbox *mb)
     shm[4] = L1C_STAT_MAGIC_W;
     shm[5]++; /* ipc_calls */
     shm[6]++; /* c44b_calls */
-    shm[9] = S2_REG32(BB_TIMER_0_REG);
+    shm[9] = bb_timer_read();
     shm[18]++; /* rfc_calls */
     if (!g_tx_active) shm[19]++; /* rfc_idle_slots */
     cmd->stock_mid = 0u; /* zero stock RFC contention on standalone L1C */
@@ -221,7 +221,7 @@ static void tx_on_1khz_tick(volatile struct fpvos_l1c_mbox *mb)
 static void tx_poll_completion(volatile struct fpvos_l1c_mbox *mb)
 {
     if (!g_tx_active) return;
-    uint32_t now_lin = fpvos_sched_lin(S2_REG32(BB_TIMER_0_REG));
+    uint32_t now_lin = fpvos_sched_lin(bb_timer_read());
     uint32_t rem = fpvos_sched_sub(g_tx_end_lin, now_lin);
     if (rem > 0u && rem < (FPVOS_SCHED_WRAP / 2u)) return;
 
@@ -248,7 +248,7 @@ static void tx_poll_oneshot(volatile struct fpvos_l1c_mbox *mb)
     volatile uint32_t *shm = (volatile uint32_t *)(uintptr_t)L1C_CTRL_SHM_ADDR;
     if (cmd->arm_magic != L1C_RFC_ARM_MAGIC || g_tx_active) return;
 
-    uint32_t bb_now = S2_REG32(BB_TIMER_0_REG);
+    uint32_t bb_now = bb_timer_read();
     uint32_t tgt = cmd->target_sf;
     if (tgt & 0x80000000u) {
         uint32_t cur_sf  = (bb_now >> 20) & 0x3ffu;
@@ -294,7 +294,7 @@ static void tx_poll_oneshot(volatile struct fpvos_l1c_mbox *mb)
         cmd->txdfe_widx = txdfe2_submit(td);
     }
 
-    uint32_t exec_bb = S2_REG32(BB_TIMER_0_REG);
+    uint32_t exec_bb = bb_timer_read();
     seq0_load_and_fire(spi_copy, scnt, desc_copy, dcnt, 0, 0u);
     cmd->req_bb28  = exec_bb;
     cmd->exec_bb28 = exec_bb;
@@ -335,7 +335,7 @@ static void tx_poll_sched(volatile struct fpvos_l1c_mbox *mb)
     }
 
     uint32_t pipe_lead = fpvos_l1c_sched_pipe_lead(sc->lat_total);
-    uint32_t now_lin = fpvos_sched_lin(S2_REG32(BB_TIMER_0_REG));
+    uint32_t now_lin = fpvos_sched_lin(bb_timer_read());
     uint32_t tx = sc->next_tx, frac = sc->next_frac;
     uint32_t rem = 0u;
 
@@ -398,7 +398,7 @@ static void tx_poll_sched(volatile struct fpvos_l1c_mbox *mb)
     }
 
     /* Sample live BB_TIMER_0 right after AFE pre-warm & TXDFE submit for exact wait computation. */
-    uint32_t fire_bb  = S2_REG32(BB_TIMER_0_REG);
+    uint32_t fire_bb  = bb_timer_read();
     uint32_t fire_lin = fpvos_sched_lin(fire_bb);
     uint32_t w = fpvos_sched_sub(tx, fire_lin + pipe_lead);
     if (w < FPVOS_SCHED_WAIT_MIN || w > FPVOS_SCHED_WAIT_MAX) {

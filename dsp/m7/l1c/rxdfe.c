@@ -18,6 +18,15 @@
 
 #define MDM_TMR_BASE      0x52000000u
 #define BB_TIMER_0_REG    0x52000028u
+#define BB_TIMER_0_LATCH  0x52000130u /* bit 0 = write-1 snapshot latch into 0x52000028/2c */
+
+/* Snapshot-latch and read the live 122.88 MHz hardware baseband timer (sf[31:20]:tick[19:0]). */
+static inline uint32_t bb_timer_read(void)
+{
+    S2_REG32(BB_TIMER_0_LATCH) |= 1u;
+    cm7_dsb();
+    return S2_REG32(BB_TIMER_0_REG);
+}
 #define MDM_SEQ0_CTRL     0x52000800u
 #define MDM_SEQ0_RAM      0x5200d000u
 #define MDM_CLK_BASE      0x5200cc50u
@@ -413,7 +422,7 @@ static void rxdfe_publish_fiq1(volatile uint32_t *l1c_shm)
     if (next_seq == 0u) next_seq = 1u;
     uint32_t slot_base = FIQ_RING_BASE + ((next_seq - 1u) & (FIQ_RING_SLOTS - 1u)) * FIQ_SLOT_BYTES;
     volatile uint32_t *hdr = (volatile uint32_t *)(uintptr_t)slot_base;
-    uint32_t bb28 = S2_REG32(BB_TIMER_0_REG);
+    uint32_t bb28 = bb_timer_read();
 
     hdr[0] = 0u;
     cm7_dsb();

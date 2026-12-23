@@ -79,6 +79,7 @@ static void dcache_clean_range(uint32_t addr, uint32_t len) {
 #define DWT_LAR             0xe0001fb0u
 #define BB_TIMER_0          0x52000028u /* Live 122.88 MHz [31:20]=sf(0..1023), [19:0]=tick(0..122879) */
 #define BB_TIMER_0_CYCLE    0x5200002cu
+#define BB_TIMER_0_LATCH    0x52000130u /* Bit 0: write-1 snapshot latch into 0x52000028/2c */
 
 /* SHARERAM & read-only L1C ITCM/DTCM ranges */
 #define SHM_MIN             0x73000000u
@@ -820,33 +821,46 @@ static uint32_t reply_step(void) {
     return 1u;
 }
 
+__attribute__((noinline, minsize))
 static uint32_t bb_since(uint32_t t0) {
+    REG32(BB_TIMER_0_LATCH) |= 1u;
+    __asm__ volatile("dsb sy" ::: "memory");
     return fpvos_sched_sub(fpvos_sched_lin(REG32(BB_TIMER_0)), t0);
 }
 
 __attribute__((noinline, minsize))
+static void bb_wait_until(uint32_t t0, uint32_t ticks) {
+    uint32_t c0 = REG32(DWT_CYCCNT), max_cyc = ticks * 8u + 62400u;
+    while (bb_since(t0) < ticks && (uint32_t)(REG32(DWT_CYCCNT) - c0) < max_cyc) { }
+}
+
+__attribute__((noinline, minsize))
 static void dsp_boot(void) {
+    REG32(BB_TIMER_0_LATCH) |= 1u;
+    __asm__ volatile("dsb sy" ::: "memory");
     uint32_t t0 = fpvos_sched_lin(REG32(BB_TIMER_0));
     g_dsp_at_bb = t0;
     DSP_CTL(8u) = 1u;               /* hold */
     DSP_CRG(0x18u) = 0x40u;
-    while (bb_since(t0) < 250u) { }
+    bb_wait_until(t0, 250u);
     DSP_CRG(0x1cu) = 0x40u;
-    while (bb_since(t0) < 500u) { }
+    bb_wait_until(t0, 500u);
     DSP_DMEM(DSP_MB) = 0u;
     DSP_DMEM(DSP_MB + 4u) = 0u;
     DSP_CTL(4u) = g_dsp_boot;
     DSP_CTL(8u) = 1u;
-    while (bb_since(t0) < 750u) { }
+    bb_wait_until(t0, 750u);
     DSP_CRG(0x90u) = 3u;
-    while (bb_since(t0) < 1000u) { }
+    bb_wait_until(t0, 1000u);
     DSP_CRG(0x94u) = 3u;
-    while (bb_since(t0) < 1250u) { }
+    bb_wait_until(t0, 1250u);
     DSP_CTL(8u) = 0u;
-    while (bb_since(t0) < 1500u) { }
+    bb_wait_until(t0, 1500u);
     DSP_CTL(0xcu) = 0x20u;
     __asm__ volatile("dsb sy" ::: "memory");
-    while (DSP_DMEM(DSP_MB) != DSP_MB_MAGIC && bb_since(t0) < 245760u) { } /* 2 ms */
+    uint32_t c0 = REG32(DWT_CYCCNT);
+    while (DSP_DMEM(DSP_MB) != DSP_MB_MAGIC && bb_since(t0) < 245760u &&
+           (uint32_t)(REG32(DWT_CYCCNT) - c0) < 1872000u) { } /* <= 2-3 ms */
     g_dsp_boot_ticks = bb_since(t0);
     g_dsp_state = DSP_DMEM(DSP_MB) == DSP_MB_MAGIC ? DSP_RUNS : DSP_FAILED;
 }
@@ -1657,8 +1671,10 @@ static void fpvos_ap_task(void *arg) {
                 g_dsp_boot = req->a1;
                 g_dsp_state = DSP_ARMED;
             }
+            int dmem_ok = !l1c_lite_on() || g_dsp_state == DSP_RUNS;
             uint32_t w[16] = { g_dsp_state | g_dsp_tries << 8, g_dsp_boot_ticks, g_dsp_jobs, g_dsp_late, g_dsp_bad, g_dsp_ticks, g_dsp_max,
-                               g_dsp_c44b, g_dsp_at_bb, DSP_DMEM(DSP_MB), DSP_DMEM(DSP_MB + 4u), DSP_DMEM(DSP_MB + 0x1cu),
+                               g_dsp_c44b, g_dsp_at_bb,
+                               dmem_ok ? DSP_DMEM(DSP_MB) : 0u, dmem_ok ? DSP_DMEM(DSP_MB + 4u) : 0u, dmem_ok ? DSP_DMEM(DSP_MB + 0x1cu) : 0u,
                                DSP_CTL(4u), DSP_CTL(8u), REG32(L1C_CTRL_BASE + 0x18u), REG32(BB_TIMER_0) };
             send_rsp(opened, CMD_DSP_CTL, 0u, w, (uint32_t)sizeof(w));
             break;

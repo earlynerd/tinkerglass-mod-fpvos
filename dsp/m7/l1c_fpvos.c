@@ -124,7 +124,7 @@ static enum fpvos_l1c_status handle_tune(uint32_t freq_arg, uint32_t mode_arg, i
             return st;
         }
         g_mbox.txdfe2_id = txdfe2_init();
-        g_prev_sf = (S2_REG32(BB_TIMER_0_REG) >> 20) & 0x3ffu;
+        g_prev_sf = (bb_timer_read() >> 20) & 0x3ffu;
     }
 
     uint32_t bw_hi = (rate_mode >= FPVOS_L1C_RATE_22M4) ? (5u << 16) : (4u << 16);
@@ -302,9 +302,11 @@ int main(void)
     for (;;) {
         g_mbox.heartbeat++;
 
-        /* 1. Exact 1 kHz BB_TIMER_0 subframe tick + TX completion once modem timer is active. */
+        /* 1. Exact 1 kHz BB_TIMER_0 subframe tick + TX completion once modem timer is active.
+         * Calling bb_timer_read() every loop iteration also keeps 0x52000028/2c continuously
+         * refreshed for AP (ap_bridge.c ring_watch / dsp_boot / rxgain_service). */
         if (g_rx_timer_started) {
-            uint32_t cur_sf = (S2_REG32(BB_TIMER_0_REG) >> 20) & 0x3ffu;
+            uint32_t cur_sf = (bb_timer_read() >> 20) & 0x3ffu;
             if (cur_sf != g_prev_sf) {
                 g_prev_sf = cur_sf;
                 tx_on_1khz_tick(&g_mbox);
