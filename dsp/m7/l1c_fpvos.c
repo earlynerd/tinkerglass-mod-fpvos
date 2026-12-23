@@ -99,6 +99,14 @@ static enum fpvos_l1c_status handle_tune(uint32_t freq_arg, uint32_t mode_arg, i
                        rate_mode == g_mbox.rate_mode &&
                        rcfg.lpf_mult == g_cur_lpf_mult);
 
+    /* Run live per-port MEASURE_RC once on first tune (after AP has booted, keeping cold boot <30 ms). */
+    if (!g_port_rc_valid && g_mbox.afe_locked) {
+        uint32_t rc0 = 16u, rc1 = 16u;
+        if (rfic_measure_rc_port(0u, &rc0) == FPVOS_L1C_OK) g_mbox.rc_port[0] = rc0;
+        if (rfic_measure_rc_port(1u, &rc1) == FPVOS_L1C_OK) g_mbox.rc_port[1] = rc1;
+        g_mbox.rc_valid_mask = g_port_rc_valid;
+    }
+
     uint32_t rf_chk[2] = { 0u, 0u };
     if (!fast_retune && g_mbox.state == FPVOS_L1C_STATE_RUNNING) {
         rxdfe_stop();
@@ -116,6 +124,7 @@ static enum fpvos_l1c_status handle_tune(uint32_t freq_arg, uint32_t mode_arg, i
             return st;
         }
         g_mbox.txdfe2_id = txdfe2_init();
+        g_prev_sf = (S2_REG32(BB_TIMER_0_REG) >> 20) & 0x3ffu;
     }
 
     uint32_t bw_hi = (rate_mode >= FPVOS_L1C_RATE_22M4) ? (5u << 16) : (4u << 16);
@@ -277,45 +286,31 @@ void HardFault_Handler(void)
 int main(void)
 {
     clear_mbox();
-    g_mbox.version = FPVOS_L1C_VERSION;
+    g_mbox.version    = FPVOS_L1C_VERSION;
+    g_mbox.rc_port[0] = 16u;
+    g_mbox.rc_port[1] = 16u;
 
-    /* Cold-boot AFE 247 MHz PLL + 4x RX ADC + AFE_TX2 gate + 780 MHz DSP PLL + RF GPIO reset. */
+    /* Cold-boot AFE 247 MHz PLL + 4x RX ADC + 780 MHz DSP PLL + RF GPIO reset
+     * (matches silicon-verified l1c_ofdm.c cold boot; MEASURE_RC/BB_TIMER_0/TXDFE2 run on first TUNE). */
     g_mbox.afe_locked = (uint32_t)rfic_init_afe_clocks();
-
-    /* Start 122.88 MHz BB_TIMER_0 & TXDFE2 rings immediately so timers & diagnostics are live. */
-    rxdfe_start_modem_timer();
-    g_mbox.txdfe2_id = txdfe2_init();
-
-    /* Run live per-port MEASURE_RC on both RFIC0 (port 0) and RFIC1 (port 1); fall back to 16. */
-    if (g_mbox.afe_locked) {
-        uint32_t rc0 = 16u, rc1 = 16u;
-        if (rfic_measure_rc_port(0u, &rc0) == FPVOS_L1C_OK) g_mbox.rc_port[0] = rc0;
-        else g_mbox.rc_port[0] = 16u;
-        if (rfic_measure_rc_port(1u, &rc1) == FPVOS_L1C_OK) g_mbox.rc_port[1] = rc1;
-        else g_mbox.rc_port[1] = 16u;
-        g_mbox.rc_valid_mask = g_port_rc_valid;
-    }
-
-    volatile uint32_t *shm = (volatile uint32_t *)(uintptr_t)L1C_CTRL_SHM_ADDR;
-    shm[4] = L1C_STAT_MAGIC_W;
-    g_prev_sf = (S2_REG32(BB_TIMER_0_REG) >> 20) & 0x3ffu;
 
     cm7_dmb();
     g_mbox.magic = FPVOS_L1C_MAGIC;
     cm7_dsb();
 
+    volatile uint32_t *shm = (volatile uint32_t *)(uintptr_t)L1C_CTRL_SHM_ADDR;
     for (;;) {
         g_mbox.heartbeat++;
 
-        /* 1. Exact 1 kHz BB_TIMER_0 subframe tick: watchdog + L1C_SHM liveness counters. */
-        uint32_t cur_sf = (S2_REG32(BB_TIMER_0_REG) >> 20) & 0x3ffu;
-        if (cur_sf != g_prev_sf) {
-            g_prev_sf = cur_sf;
-            tx_on_1khz_tick(&g_mbox);
+        /* 1. Exact 1 kHz BB_TIMER_0 subframe tick + TX completion once modem timer is active. */
+        if (g_rx_timer_started) {
+            uint32_t cur_sf = (S2_REG32(BB_TIMER_0_REG) >> 20) & 0x3ffu;
+            if (cur_sf != g_prev_sf) {
+                g_prev_sf = cur_sf;
+                tx_on_1khz_tick(&g_mbox);
+            }
+            tx_poll_completion(&g_mbox);
         }
-
-        /* 2. Complete any finished TX burst and power down AFE_TX2 immediately. */
-        tx_poll_completion(&g_mbox);
 
         /* 3. Keep RXDFE descriptor ring fed & watch ap_bridge's L1C_SHM->rx_rate2 toggle. */
         if (g_mbox.state == FPVOS_L1C_STATE_RUNNING) {

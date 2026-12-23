@@ -147,8 +147,6 @@ static int rfic_init_afe_clocks(void)
     for (uint32_t ch = 0u; ch < 4u; ch++) {
         S2_REG32(AFE_BASE + 0x0080u + ch * 4u) = 1u;
     }
-    /* Enable AFE_TX2 (lane 2, 0x48059600) channel clock gate while keeping DAC powered OFF. */
-    S2_REG32(AFE_BASE + 0x0098u) = 1u;
 
     for (size_t i = 0u; i < sizeof(rx_adc_en) / sizeof(rx_adc_en[0]); i++) {
         for (uint32_t ch = 0u; ch < 4u; ch++) {

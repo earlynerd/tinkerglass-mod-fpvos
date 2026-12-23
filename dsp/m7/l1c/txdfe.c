@@ -92,6 +92,9 @@ static void afe_tx2_power(uint32_t on)
  * Returns TXDFE2 ID register readback (0x52087000). */
 static uint32_t txdfe2_init(void)
 {
+    /* Enable AFE_TX2 (lane 2, 0x48059600) channel clock gate while keeping DAC powered OFF. */
+    S2_REG32(AFE_BASE + 0x0098u) = 1u;
+    cm7_dsb();
     afe_tx2_power(0u);
 
     for (uint32_t s = 0u; s < TXDFE_RING_SLOTS; s++) {

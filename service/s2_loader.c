@@ -372,12 +372,15 @@ static int lk_read_3words(int fd, uint32_t addr, uint32_t *w0, uint32_t *w1, uin
     for (char *q = out; *q; q++) if (*q >= 'A' && *q <= 'F') *q = (char)(*q + 32);
     char *p = strstr(out, tag);
     if (!p) return -1;
-    char *end = NULL;
-    *w0 = (uint32_t)strtoul(p + strlen(tag), &end, 16);
-    if (!end) return -1;
-    *w1 = (uint32_t)strtoul(end, &end, 16);
-    if (!end) return -1;
-    *w2 = (uint32_t)strtoul(end, &end, 16);
+    char *cur = p + strlen(tag), *end = NULL;
+    *w0 = (uint32_t)strtoul(cur, &end, 16);
+    if (!end || end == cur) return -1;
+    cur = end;
+    *w1 = (uint32_t)strtoul(cur, &end, 16);
+    if (!end || end == cur) return -1;
+    cur = end;
+    *w2 = (uint32_t)strtoul(cur, &end, 16);
+    if (!end || end == cur) return -1;
     return 0;
 }
 
@@ -498,30 +501,39 @@ int s2_radio_load_volatile(const s2_load_plan *plan, const volatile int *stop) {
             s2_fail("standalone L1C reset kickoff failed");
             goto done;
         }
-        /* Confirm standalone L1C mailbox magic, version, and advancing heartbeat. */
+        /* Confirm standalone L1C mailbox magic, version, and advancing heartbeat via single aligned dw. */
         uint32_t magic = 0u, ver = 0u, hb0 = 0u, hb1 = 0u;
         int alive = 0;
         for (int i = 0; i < 20 && (!stop || !*stop); i++) {
             usleep(50000);
-            if (lk_read_word(tty, l1c_dtcm + 0u, &magic) == 0 && magic == (uint32_t)TG_S2DSP_L1C_LITE_MAGIC &&
-                lk_read_word(tty, l1c_dtcm + 4u, &ver) == 0 && ver == 1u &&
-                lk_read_word(tty, l1c_dtcm + 8u, &hb1) == 0) {
-                if (hb0 == 0u) hb0 = hb1;
-                else if (hb1 != hb0) { alive = 1; break; }
+            uint32_t m = 0u, v = 0u, h = 0u;
+            if (lk_read_3words(tty, l1c_dtcm, &m, &v, &h) == 0) {
+                magic = m; ver = v; hb1 = h;
+                if (m == (uint32_t)TG_S2DSP_L1C_LITE_MAGIC && v == 1u) {
+                    if (hb0 == 0u) hb0 = h;
+                    else if (h != hb0) { alive = 1; break; }
+                }
             }
         }
         if (!alive) {
-            s2_fail("standalone L1C did not publish advancing heartbeat (magic=0x%08x ver=%u hb=%u)",
-                    magic, ver, hb1);
+            uint32_t state = 0u, afe = 0u, txid = 0u, cfsr = 0u, hfsr = 0u;
+            char dump[1024];
+            if (lk_cmd(tty, dump, sizeof dump, "dw 0x%x 32", l1c_dtcm) == 0) {
+                fprintf(stderr, "s2_loader: standalone L1C mbox dump:\n%s\n", dump);
+            }
+            (void)lk_read_word(tty, l1c_dtcm + 0x0cu, &state);
+            (void)lk_read_word(tty, l1c_dtcm + 0x2cu, &afe);
+            (void)lk_read_word(tty, l1c_dtcm + 0x6cu, &txid);
+            (void)lk_read_word(tty, l1c_dtcm + 0x94u, &cfsr);
+            (void)lk_read_word(tty, l1c_dtcm + 0x98u, &hfsr);
+            s2_fail("standalone L1C did not publish advancing heartbeat (magic=0x%08x ver=%u hb=%u state=%u afe=%u txid=0x%08x cfsr=0x%08x hfsr=0x%08x)",
+                    magic, ver, hb1, state, afe, txid, cfsr, hfsr);
             goto done;
         }
-        uint32_t afe_ok = 0u, rc0 = 0u, rc1 = 0u, txid = 0u;
+        uint32_t afe_ok = 0u;
         (void)lk_read_word(tty, l1c_dtcm + 0x2cu, &afe_ok);
-        (void)lk_read_word(tty, l1c_dtcm + 0x48u, &rc0);
-        (void)lk_read_word(tty, l1c_dtcm + 0x4cu, &rc1);
-        (void)lk_read_word(tty, l1c_dtcm + 0x6cu, &txid);
-        fprintf(stderr, "s2_loader: standalone L1C alive (%zu B -> 0x%08x, hb=%u->%u afe=%u rc=%u/%u txdfe2_id=0x%08x)\n",
-                plan->l1c_standalone_len, l1c_itcm, hb0, hb1, afe_ok, rc0, rc1, txid);
+        fprintf(stderr, "s2_loader: standalone L1C alive (%zu B -> 0x%08x, ver=%u hb=%u->%u afe=%u)\n",
+                plan->l1c_standalone_len, l1c_itcm, ver, hb0, hb1, afe_ok);
 
         /* Stage stock ap.img (held at S2_LK_AFTER_AP) + our AP bridge hook and chain AP. */
         if ((stop && *stop) || fb_file(fd, "modem-sparrow-ap", SET_DIR "ap.img") < 0) goto done;
