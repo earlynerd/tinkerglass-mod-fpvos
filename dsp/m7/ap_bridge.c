@@ -974,13 +974,18 @@ static void dsp_boot(void) {
     g_dsp_state = REG32(mb) == DSP_MB_MAGIC ? DSP_RUNS : DSP_FAILED;
 }
 
+static void dwt_enable(void);
+
 __attribute__((noinline, minsize))
 static void dsp_swap(const volatile uint32_t *l1c) {
+    dwt_enable();
     g_dsp_c44b = l1c[6];
     const uint32_t d0 = l1c[35]; /* dsp_dropped (+0x8c) */
     REG32(L1C_CTRL_BASE + 0x88u) = FIQ_MAGIC; /* dsp_ours: no more messages to the stock DSP; let it finish the last one */
     __asm__ volatile("dsb sy" ::: "memory");
-    for (uint32_t w = 0u; w < 10u && l1c[35] == d0; w++) VTASK_DELAY(1u);
+    if (!l1c_lite_on()) {
+        for (uint32_t w = 0u; w < 10u && l1c[35] == d0; w++) VTASK_DELAY(1u);
+    }
     VTASK_DELAY(2u);
     g_dsp_tries = 0u;
     do dsp_boot(); while (g_dsp_state != DSP_RUNS && ++g_dsp_tries < 3u);
@@ -1665,6 +1670,8 @@ static void fpvos_ap_task(void *arg) {
         case CMD_TX_INFO: {
             dwt_enable();
             g_tx_last_hb_tick = XTASK_GET_TICK();
+            REG32(BB_TIMER_0_LATCH) |= 1u;
+            __asm__ volatile("dsb sy" ::: "memory");
             uint32_t out[11];
             out[0]  = TX_BUF_BASE;
             out[1]  = TX_BUF_MAX_BYTES;
@@ -1797,11 +1804,16 @@ static void fpvos_ap_task(void *arg) {
                 g_dsp_boot = req->a1;
                 g_dsp_state = DSP_ARMED;
             }
-            int dmem_ok = !l1c_lite_on() || g_dsp_state == DSP_RUNS;
+            int lite = l1c_lite_on();
+            int dmem_ok = !lite || g_dsp_state == DSP_RUNS;
+            REG32(BB_TIMER_0_LATCH) |= 1u;
+            __asm__ volatile("dsb sy" ::: "memory");
             uint32_t w[16] = { g_dsp_state | g_dsp_tries << 8, g_dsp_boot_ticks, g_dsp_jobs, g_dsp_late, g_dsp_bad, g_dsp_ticks, g_dsp_max,
                                g_dsp_c44b, g_dsp_at_bb,
                                dmem_ok ? DSP_DMEM(DSP_MB) : 0u, dmem_ok ? DSP_DMEM(DSP_MB + 4u) : 0u, dmem_ok ? DSP_DMEM(DSP_MB + 0x1cu) : 0u,
-                               DSP_CTL(4u), DSP_CTL(8u), REG32(L1C_CTRL_BASE + 0x18u), REG32(BB_TIMER_0) };
+                               DSP_CTL(4u), DSP_CTL(8u),
+                               lite ? REG32((uint32_t)TG_S2DSP_L1C_DTCM_GLOBAL + 8u) : REG32(L1C_CTRL_BASE + 0x18u),
+                               REG32(BB_TIMER_0) };
             send_rsp(opened, CMD_DSP_CTL, 0u, w, (uint32_t)sizeof(w));
             break;
         }

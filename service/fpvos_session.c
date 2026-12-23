@@ -190,9 +190,23 @@ static pid_t child_start(const char *assets, int channel, int pair) {
     snprintf(a, sizeof a, "--assets=%s", assets);
     snprintf(c, sizeof c, "--channel=%d", channel);
     /* what works on the bench, see docs/status.md */
-    char *const argv[] = { (char *)"fpvos_view", (char *)"join", (char *)"--session", a, c, (char *)"--live-tx",
-                           (char *)"--tx-gain=0x15", (char *)"--fem2=01:02", (char *)"--ant=1", (char *)"--ul-us=3285",
-                           pair ? (char *)"--bind" : NULL, NULL };
+    const char *l1c_stock = getenv("FPVOS_L1C_STOCK");
+    const int use_l1c_lite = !(l1c_stock && l1c_stock[0] && l1c_stock[0] != '0');
+    char *argv[14];
+    int n = 0;
+    argv[n++] = (char *)"fpvos_view";
+    argv[n++] = (char *)"join";
+    argv[n++] = (char *)"--session";
+    argv[n++] = a;
+    argv[n++] = c;
+    argv[n++] = (char *)"--live-tx";
+    argv[n++] = (char *)"--tx-gain=0x15";
+    argv[n++] = (char *)"--fem2=01:02";
+    argv[n++] = (char *)"--ant=1";
+    argv[n++] = (char *)"--ul-us=3285";
+    if (use_l1c_lite) argv[n++] = (char *)"--l1c-lite";
+    if (pair) argv[n++] = (char *)"--bind";
+    argv[n] = NULL;
     fflush(stdout);
     const pid_t parent = getpid(), pid = fork();
     if (pid == 0) {

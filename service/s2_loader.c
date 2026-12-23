@@ -910,8 +910,8 @@ int s2_bridge_tune_5g(uint32_t freq_mhz, uint32_t bw_code, s2_rx_stats *out, int
         return -1;
     if (out && got == sizeof w) unpack_rx_stats(w, out);
     if (st != 0u || got != sizeof w) {
-        fprintf(stderr, "s2_loader: tune_5g(%u MHz nf=0x%04x) failed: st=0x%08x got=%u cur_nf=0x%08x ms=%u rx_ticks0=%u rx_pwr0=0x%08x br=0x%08x dsp_hb=0x%08x\n",
-                freq_mhz, nf, st, got, w[0], w[1], w[6], w[2], w[10], w[11]);
+        fprintf(stderr, "s2_loader: tune_5g(%u MHz nf=0x%04x) failed: st=0x%08x got=%u cur_nf=0x%08x ms=%u rx_ticks0=%u rx_pwr0=0x%08x br=0x%08x\n",
+                freq_mhz, nf, st, got, w[0], w[1], w[6], w[2], w[10]);
         s2_l1c_stat ls;
         if (s2_bridge_l1c_stat(&ls, 1000) == 0) {
             fprintf(stderr, "s2_loader: tune_5g diag l1c(magic=0x%08x ipc=%u c44b=%u rfc=%u rxdfe=%u msg=0x%x)\n",
