@@ -54,8 +54,9 @@
 #define PMU_DSP_CLK_SEL     (PMU_BASE + 0x0fcu)
 #define PMU_DSP_CLK_DIV     (PMU_BASE + 0x114u)
 
-/* Sparrow2 inter-core IPC table (ipc.bin @ 0x61000000) & hardware mailbox (0x48112000) */
+/* Sparrow2 inter-core IPC table (ipc.bin @ 0x61000000), shared boot info (+0x400), & mailbox */
 #define IPC_TABLE_BASE      ((uint32_t)TG_S2DSP_IPC_TABLE_BASE)
+#define SINFO_BASE          (IPC_TABLE_BASE + 0x400u)
 #define IPC_POOL_BASE       ((uint32_t)TG_S2DSP_IPC_POOL_BASE)
 #define IPC_POOL_LIMIT      (IPC_POOL_BASE + 0x30000u)
 #define IPC_TABLE_MAGIC     0xdeadbeefu
@@ -2048,7 +2049,22 @@ int main(void) {
     ap_calibrate_clock();
     g_ms_last_cyc = cm7_cycles();
 
+    /* Initialize Sparrow2 shared boot-sync block @ 0x61000400 matching stock AP GND init:
+     *   +0x09 (0x61000409) = 0
+     *   +0x4b (0x6100044b) = 2    (role = GND / Goggles 3; CP validates role in {1, 2, 3})
+     *   +0x51 (0x61000451) = 1
+     *   +0x270 (0x61000670) = 0
+     * Publish AP IPC channels first, then set +0x22 (0x61000422) = 0x55 (AP ready) to
+     * release stock CP's boot barrier (which waits for L1C 0x61000428==0xbbee3388 & AP 0x55). */
+    S2_REG8(SINFO_BASE + 0x09u) = 0u;
+    S2_REG8(SINFO_BASE + 0x4bu) = 2u;
+    S2_REG8(SINFO_BASE + 0x51u) = 1u;
+    REG32(SINFO_BASE + 0x270u)  = 0u;
+    cm7_dsb();
     ap_ipc_stub_poll();
+    S2_REG8(SINFO_BASE + 0x22u) = 0x55u;
+    cm7_dsb();
+
     (void)s2_dwc3_init(&g_usb, S2_DWC3_DMA_POOL_BASE);
 
     for (;;) {

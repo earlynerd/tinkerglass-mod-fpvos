@@ -906,7 +906,7 @@ int s2_bridge_tune_5g(uint32_t freq_mhz, uint32_t bw_code, s2_rx_stats *out, int
         }
         uint32_t sinfo[24] = { 0 };
         if (s2_bridge_read_shm(0x61000400u, sinfo, sizeof sinfo, 1000) == 0) {
-            fprintf(stderr, "s2_loader: tune_5g diag sinfo(rdy=0x%08x cp_asrt=0x%08x l1c_asrt=0x%08x role=0x%02x dsp_asrt=0x%08x)\n",
+            fprintf(stderr, "s2_loader: tune_5g diag sinfo(rdy=0x%08x cp_alive=0x%08x l1c_alive=0x%08x role=0x%02x dsp_alive=0x%08x)\n",
                     sinfo[8], sinfo[9], sinfo[10], (sinfo[18] >> 24) & 0xffu, sinfo[21]);
         }
         uint32_t ipc_tbl[2 + 25 * 5];
