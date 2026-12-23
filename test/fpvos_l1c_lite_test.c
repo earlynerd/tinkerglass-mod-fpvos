@@ -27,6 +27,7 @@ _Static_assert((uint32_t)TG_S2DSP_L1C_SYS_GATE1 == 0x40001080u, "l1c_sys_gate1")
 _Static_assert((uint32_t)TG_S2DSP_L1C_RST_CLR == 0x50013138u, "l1c_rst_clr");
 _Static_assert((uint32_t)TG_S2DSP_L1C_RST_SET == 0x5001313cu, "l1c_rst_set");
 _Static_assert((uint32_t)TG_S2DSP_L1C_RST_STAT == 0x50013140u, "l1c_rst_stat");
+_Static_assert((uint32_t)TG_S2DSP_L1C_LITE_RFC_LATENCY_TICKS == 40u, "l1c_lite_rfc_latency_ticks");
 
 static int g_fail;
 #define CHECK(c)                                                                  \

@@ -134,6 +134,6 @@
     "l1c_rst_clr": 1342255416,
     "l1c_rst_set": 1342255420,
     "l1c_rst_stat": 1342255424,
-    "l1c_lite_rfc_latency_ticks": 2860
+    "l1c_lite_rfc_latency_ticks": 40
   }
 }

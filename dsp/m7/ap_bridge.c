@@ -605,10 +605,9 @@ static void rxgain_apply(void) {
     if (lite) {
         for (uint32_t a = 0u; !g_rxg_on && a < 2u; a++) {
             uint32_t idx = mb->gain_idx[a];
-            if (idx >= RXGAIN_STEPS) idx = RXGAIN_STEPS - 1u;
-            uint32_t base = idx > FPVOS_GAIN_MAX_DOWN ? idx - FPVOS_GAIN_MAX_DOWN : 0u;
-            g_rxg_base[a] = base;
-            g_rxg[a].down = idx - base;
+            if (idx > FPVOS_GAIN_MAX_DOWN) idx = FPVOS_GAIN_MAX_DOWN;
+            g_rxg_base[a] = 0u;
+            g_rxg[a].down = idx;
         }
     } else {
         if (t < 0x73002b54u || t > 0x73003000u || (t & 3u)) { g_rxg_err++; return; }

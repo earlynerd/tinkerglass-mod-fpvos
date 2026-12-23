@@ -72,12 +72,14 @@ static void afe_tx2_power(uint32_t on)
         for (volatile uint32_t d = 0u; d < 1600u; d++) cm7_nop(); /* ~10 us DAC analog pre-warm */
         S2_REG32(AFE_TX2_MMIO + 0x04u) = 1u;
         S2_REG32(AFE_TX2_MMIO + 0x08u) = 1u;
+        S2_REG32(AFE_TX2_MMIO + 0x0cu) = 1u;
         S2_REG32(AFE_TX2_MMIO + 0x80u) = 1u;
         S2_REG32(AFE_TX2_MMIO + 0x84u) = 1u;
         cm7_dsb();
     } else {
         S2_REG32(AFE_TX2_MMIO + 0x84u) = 0u;
         S2_REG32(AFE_TX2_MMIO + 0x80u) = 0u;
+        S2_REG32(AFE_TX2_MMIO + 0x0cu) = 0u;
         S2_REG32(AFE_TX2_MMIO + 0x08u) = 0u;
         S2_REG32(AFE_TX2_MMIO + 0x04u) = 0u;
         cm7_dsb();
@@ -92,8 +94,16 @@ static void afe_tx2_power(uint32_t on)
  * Returns TXDFE2 ID register readback (0x52087000). */
 static uint32_t txdfe2_init(void)
 {
-    /* Enable AFE_TX2 (lane 2, 0x48059600) channel clock gate while keeping DAC powered OFF. */
+    /* Enable AFE_TX2 (lane 2, 0x48059600) channel clock gate & cold-boot DAC bias trims while OFF. */
     S2_REG32(AFE_BASE + 0x0098u) = 1u;
+    S2_REG32(AFE_TX2_MMIO + 0x90u) = 0u;
+    S2_REG32(AFE_TX2_MMIO + 0x40u) = 0u;
+    S2_REG32(AFE_TX2_MMIO + 0x44u) = 0u;
+    S2_REG32(AFE_TX2_MMIO + 0x48u) = 0u;
+    S2_REG32(AFE_TX2_MMIO + 0x18u) = 0u;
+    for (uint32_t off = 0x20u; off <= 0x3cu; off += 4u) S2_REG32(AFE_TX2_MMIO + off) = 0x0006u;
+    S2_REG32(AFE_TX2_MMIO + 0x94u) = 0u;
+    S2_REG32(AFE_TX2_MMIO + 0x88u) = 0u;
     cm7_dsb();
     afe_tx2_power(0u);
 

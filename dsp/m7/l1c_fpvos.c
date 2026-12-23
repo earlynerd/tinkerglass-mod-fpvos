@@ -32,9 +32,12 @@ static uint32_t g_prev_sf;
 static uint32_t g_cur_lpf_mult;
 static int      g_has_tuned;
 static uint8_t  g_agc_auto;
+static uint8_t  g_agc_hold_ms;
 static uint8_t  g_agc_ms[4];
 static uint8_t  g_agc_quiet[4];
 static uint32_t g_agc_peak[4];
+
+#define FPVOS_L1C_AGC_MAX_STEP 22u /* +1 dB floor for pre-lock AGC (never rail to -41 dB) */
 
 static void clear_mbox(void)
 {
@@ -52,7 +55,8 @@ static void sync_gain_mbox(void)
 
 static void agc_reset(int enable)
 {
-    g_agc_auto = enable ? 1u : 0u;
+    g_agc_auto    = enable ? 1u : 0u;
+    g_agc_hold_ms = enable ? 12u : 0u; /* skip 12 ms RXDFE lane-reset power transients */
     for (unsigned a = 0u; a < 4u; a++) {
         g_agc_ms[a]    = 0u;
         g_agc_quiet[a] = 0u;
@@ -64,6 +68,7 @@ static void agc_on_1khz_tick(void)
 {
     uint32_t mask = g_mbox.ant_mask & 0x0fu;
     if (!g_agc_auto || g_tx_active || mask == 0u) return;
+    if (g_agc_hold_ms > 0u) { g_agc_hold_ms--; return; }
     uint8_t steps[4];
     uint32_t changed = 0u;
     for (unsigned a = 0u; a < 4u; a++) {
@@ -72,7 +77,7 @@ static void agc_on_1khz_tick(void)
         uint32_t pwr = S2_REG32(RXDFE_POWER_REG(a));
         if (pwr > FPVOS_GAIN_CLIP) {
             uint32_t nxt = (uint32_t)steps[a] + 4u; /* fast -8 dB clip recovery */
-            if (nxt >= FPVOS_L1C_GAIN_STEPS) nxt = FPVOS_L1C_GAIN_STEPS - 1u;
+            if (nxt > FPVOS_L1C_AGC_MAX_STEP) nxt = FPVOS_L1C_AGC_MAX_STEP;
             if (nxt != steps[a]) { steps[a] = (uint8_t)nxt; changed |= (1u << a); }
             g_agc_ms[a] = 0u; g_agc_peak[a] = 0u; g_agc_quiet[a] = 0u;
             continue;
@@ -85,7 +90,7 @@ static void agc_on_1khz_tick(void)
         if (pk > FPVOS_GAIN_HIGH) {
             g_agc_quiet[a] = 0u;
             uint32_t nxt = steps[a];
-            for (uint32_t p = pk; p > FPVOS_GAIN_TARGET && nxt + 1u < FPVOS_L1C_GAIN_STEPS; p = (p / 8u) * 5u) {
+            for (uint32_t p = pk; p > FPVOS_GAIN_TARGET && nxt < FPVOS_L1C_AGC_MAX_STEP; p = (p / 8u) * 5u) {
                 nxt++;
             }
             if (nxt != steps[a]) { steps[a] = (uint8_t)nxt; changed |= (1u << a); }
@@ -263,6 +268,7 @@ static uint32_t dispatch_cmd(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2)
             return handle_tune(g_mbox.center_khz, new_mask | (a0 << 8), FPVOS_L1C_GAIN_KEEP);
         }
         rxdfe_switch_rate_live(a0, a2);
+        if (g_agc_auto) agc_reset(1);
         g_mbox.rate_mode      = a0;
         g_mbox.resampler_step = g_rx_resamp_step;
         g_mbox.ring_len       = g_rx_ring_len;
@@ -390,11 +396,13 @@ int main(void)
             uint32_t want_fast = (shm[36] == FIQ_MAGIC_WORD) ? 1u : 0u;
             if (want_fast && g_mbox.rate_mode == FPVOS_L1C_RATE_15M36) {
                 rxdfe_switch_rate_live(FPVOS_L1C_RATE_11M2, 0u);
+                if (g_agc_auto) agc_reset(1);
                 g_mbox.rate_mode      = FPVOS_L1C_RATE_11M2;
                 g_mbox.resampler_step = g_rx_resamp_step;
                 g_mbox.ring_len       = g_rx_ring_len;
             } else if (!want_fast && g_mbox.rate_mode == FPVOS_L1C_RATE_11M2) {
                 rxdfe_switch_rate_live(FPVOS_L1C_RATE_15M36, 0u);
+                if (g_agc_auto) agc_reset(1);
                 g_mbox.rate_mode      = FPVOS_L1C_RATE_15M36;
                 g_mbox.resampler_step = g_rx_resamp_step;
                 g_mbox.ring_len       = g_rx_ring_len;
