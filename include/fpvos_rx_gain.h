@@ -33,8 +33,12 @@ typedef struct {
     uint32_t quiet, wait;       /* looks too quiet; a change has not reached the radio yet */
 } fpvos_rx_gain;
 
+#ifndef FPVOS_RXGAIN_FN
+#define FPVOS_RXGAIN_FN     static inline
+#endif
+
 /* The radio has the new gain: the ms under way was still received at the old one */
-static inline void fpvos_rx_gain_written(fpvos_rx_gain *g) {
+FPVOS_RXGAIN_FN void fpvos_rx_gain_written(fpvos_rx_gain *g) {
     if (!g->wait) return;
     g->wait = g->before = g->quiet = 0u;
     g->loud = 0u;
@@ -42,7 +46,7 @@ static inline void fpvos_rx_gain_written(fpvos_rx_gain *g) {
 }
 
 /* Another ms. Returns nonzero when `down` has changed. */
-static inline int fpvos_rx_gain_ms(fpvos_rx_gain *g, uint32_t power) {
+FPVOS_RXGAIN_FN int fpvos_rx_gain_ms(fpvos_rx_gain *g, uint32_t power) {
     if (g->wait) return 0;
     if ((int32_t)g->n >= 0 && power > g->loud) g->loud = power;
     if ((int32_t)++g->n < (int32_t)FPVOS_GAIN_LOOK) return 0;

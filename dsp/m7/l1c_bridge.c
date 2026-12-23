@@ -128,6 +128,7 @@ struct fpvos_l1c_shm {
     volatile uint32_t dsp_ours;       /* +0x88: AP -> L1C: our DSP image runs, drop the messages to the stock one */
     volatile uint32_t dsp_dropped;    /* +0x8c: messages dropped */
     volatile uint32_t rx_rate2;       /* +0x90: AP -> L1C: FIQ_MAGIC: receive at 11.2 MS/s */
+    volatile uint32_t rx_4ant;        /* +0x94: AP -> L1C: FIQ_MAGIC: 4-antenna native 4x8-bit packed RXDFE dump */
 };
 
 struct fpvos_rfc_cmd {
@@ -688,6 +689,12 @@ int fpvos_l1c_rxdfe_body(uint32_t path, void *cfg, void *desc) {
                 d[0]  = (96u << 17) | (6u << 13) | 96u;
                 d[1]  = 0x100a0000u;
                 d[32] = 0x2c1b6db6u; /* 247 MHz / 16 / 11.2 MHz, times 2^29 */
+                /* Native 4x8-bit post-ChFIR packing ({I0,Q0,I1,Q1,I2,Q2,I3,Q3} = 8 B/sample, identical
+                 * 89,600 B/block ring footprint). Stock d[24]/d[7] shifts yield int8 = int12 >> 4,
+                 * landing the 52..59 dB fpvos_rx_gain window cleanly at 18..39 LSB RMS with 0% clip. */
+                if (st->rx_4ant == FIQ_MAGIC) {
+                    d[39] = (d[39] & ~0xffu) | 0x30u | ((path & 3u) << 2);
+                }
             }
         }
         st->rxdfe_desc1c = d[0x1cu / 4u];

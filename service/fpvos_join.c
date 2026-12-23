@@ -86,7 +86,8 @@ typedef struct {
     fpvos_rx_order   orders[JOIN_ORDERS], order_out; /* under a_mu: what the DSP is to be told */
     unsigned         order_head, order_tail;
     int              use_bins;
-    uint32_t         gain_ant, gain_down, gain_tlm[2], comb_tlm;
+    uint32_t         gain_ant, gain_down, gain_tlm[4], comb_tlm, comb_tlm2, comb_excl;
+    int              comb_ants;  /* 1, 2 (--both, default), or 4 (--quad / --four / --ants=4) */
     pthread_mutex_t  au_mu;
     pthread_cond_t   au_cv;
     pthread_mutex_t  rx_mu;         /* guards rx (push_slot vs rhythm/stat reads) */
@@ -467,8 +468,11 @@ static int join_fiq_cb(const uint8_t *slot, void *ctx) {
     join_enqueue(c, slot);
     s2_sched_tlm_from_slot(slot, &c->tlm);
     c->tlm_valid = 1;
-    memcpy(c->gain_tlm, slot + S2_FIQ_RXGAIN_OFF, sizeof c->gain_tlm);
+    memcpy(c->gain_tlm, slot + S2_FIQ_RXGAIN_OFF, 8u);
+    memcpy(c->gain_tlm + 2, slot + S2_FIQ_RXGAIN2_OFF, 8u);
     memcpy(&c->comb_tlm, slot + S2_FIQ_COMB_OFF, sizeof c->comb_tlm);
+    memcpy(&c->comb_tlm2, slot + S2_FIQ_COMB2_OFF, sizeof c->comb_tlm2);
+    memcpy(&c->comb_excl, slot + S2_FIQ_COMB_EXCL_OFF, sizeof c->comb_excl);
     jp_frame(slot);
     jp_gap();
     uint32_t len;
@@ -867,7 +871,9 @@ static void join_fill_args(int argc, char **argv, int *ok, const char **assets, 
             fe->fem_bank1_rx = 0x4bu;
         }
         else if (i == 2 && !strcmp(a, "--session")) { /* handled by cmd_join */ }
-        else if (!strcmp(a, "--free-run") || !strcmp(a, "--no-seek") || !strcmp(a, "--no-both")) { /* handled by cmd_join */ }
+        else if (!strcmp(a, "--free-run") || !strcmp(a, "--no-seek") || !strcmp(a, "--no-both") ||
+                 !strcmp(a, "--both") || !strcmp(a, "--four") || !strcmp(a, "--quad") ||
+                 !strncmp(a, "--ants=", 7)) { /* handled by cmd_join */ }
         else if (!strcmp(a, "--rxdfe-report")) g_join_rxdfe_report = 1;
         else {
             fprintf(stderr, "join: unknown option %s\n", a);
@@ -1158,8 +1164,24 @@ static void *join_ctl_worker(void *arg) {
             }
             uint32_t shown = 0u, verr = 0u;
             if (c->vout) fpvos_video_stats(c->vout, NULL, &shown, NULL, &verr);
+            char gstr[40], sstr[40];
+            if (c->comb_ants == 4) {
+                snprintf(gstr, sizeof gstr, "-%u/-%u/-%u/-%u",
+                         2u * (c->gain_tlm[0] >> 24 & 0x7fu), 2u * (c->gain_tlm[1] >> 24 & 0x7fu),
+                         2u * (c->gain_tlm[2] >> 24 & 0x7fu), 2u * (c->gain_tlm[3] >> 24 & 0x7fu));
+                snprintf(sstr, sizeof sstr, "%u/%u/%u/%u%s%x",
+                         (c->comb_tlm & 0xffffu) * 100u >> 15, (c->comb_tlm >> 16) * 100u >> 15,
+                         (c->comb_tlm2 & 0xffffu) * 100u >> 15, (c->comb_tlm2 >> 16) * 100u >> 15,
+                         c->comb_excl ? " excl=" : "", c->comb_excl);
+                if (!c->comb_excl) sstr[strlen(sstr) - 1] = '\0';
+            } else {
+                snprintf(gstr, sizeof gstr, "-%u/-%u",
+                         2u * (c->gain_tlm[0] >> 24 & 0x7fu), 2u * (c->gain_tlm[1] >> 24 & 0x7fu));
+                snprintf(sstr, sizeof sstr, "%u/%u",
+                         (c->comb_tlm & 0xffffu) * 100u >> 15, (c->comb_tlm >> 16) * 100u >> 15);
+            }
             printf("join: t=%3llus %s seq=%u | fire=%u miss=%u late=%u wd=%u wait=%u slots=%u/%u | "
-                   "ul=%.1f au=%u bcn=%u peer=%08x mac=%u %s T=%.2fus rms=%.2fus ovf=%u logins=%u bursts=%llu/%llu miss=%llu vbytes=%llu shown=%u vdrop=%u verr=%u peak=%.0f gain=-%u/-%u sum=%u/%u bad=%llu/%llu,%llu/%llu,%llu/%llu,%llu/%llu,%llu/%llu passes=%.1f base=%llu/%llu,%llu/%llu gaps=%llu late=%llu again=%llu bins=%llu words=%llu/%llu track=%u%s link=%dkbps/%d%% ask=%u falls=%u\n",
+                   "ul=%.1f au=%u bcn=%u peer=%08x mac=%u %s T=%.2fus rms=%.2fus ovf=%u logins=%u bursts=%llu/%llu miss=%llu vbytes=%llu shown=%u vdrop=%u verr=%u peak=%.0f gain=%s sum=%s bad=%llu/%llu,%llu/%llu,%llu/%llu,%llu/%llu,%llu/%llu passes=%.1f base=%llu/%llu,%llu/%llu gaps=%llu late=%llu again=%llu bins=%llu words=%llu/%llu track=%u%s link=%dkbps/%d%% ask=%u falls=%u\n",
                    (unsigned long long)((now - k->t0) / 1000000u), login ? "LOGIN" : "LINK",
                    t.consume_seq, t.fires, t.misses, t.late, t.wd_trips, t.last_wait,
                    t.slot_state[0], t.slot_state[1], c->ul_meas_us, aus, c->beacons, c->ap_peer, c->mac_pkts,
@@ -1167,8 +1189,7 @@ static void *join_ctl_worker(void *arg) {
                    (unsigned long long)st.bursts_locked, (unsigned long long)st.bursts_detected,
                    (unsigned long long)st.bursts_missing, (unsigned long long)st.video_bytes, shown, c->au_drops, verr,
                    st.bursts_locked > k->peak_n ? (double)(st.peak_sum - k->peak_sum) / (double)(st.bursts_locked - k->peak_n) : 0.0,
-                   2u * (c->gain_tlm[0] >> 24 & 0x7fu), 2u * (c->gain_tlm[1] >> 24 & 0x7fu),
-                   (c->comb_tlm & 0xffffu) * 100u >> 15, (c->comb_tlm >> 16) * 100u >> 15,
+                   gstr, sstr,
                    (unsigned long long)st.coded_bad[0], (unsigned long long)st.coded_blocks[0],
                    (unsigned long long)st.coded_bad[1], (unsigned long long)st.coded_blocks[1],
                    (unsigned long long)st.coded_bad[2], (unsigned long long)st.coded_blocks[2],
@@ -1303,13 +1324,21 @@ int cmd_join(int argc, char **argv) {
     /* Receive from the radio's IQ dump ring with the stock search held, so without its 8 ms pauses. */
     const char *re = getenv("FPVOS_RING");
     uint32_t stream_f = (ant < 4u && !(re && re[0] == '0')) ? S2_STREAM_F_RING | S2_STREAM_F_HOLD : 0u;
-    int both = 1;
+    int comb_ants = 2;
     c->seek = !bind; /* what is known is the air unit from before */
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--free-run")) c->free_run = 1;
-        if (!strcmp(argv[i], "--no-seek")) c->seek = 0;
-        if (!strcmp(argv[i], "--no-both")) both = 0;
+        else if (!strcmp(argv[i], "--no-seek")) c->seek = 0;
+        else if (!strcmp(argv[i], "--no-both")) comb_ants = 1;
+        else if (!strcmp(argv[i], "--both")) comb_ants = 2;
+        else if (!strcmp(argv[i], "--four") || !strcmp(argv[i], "--quad")) comb_ants = 4;
+        else if (!strncmp(argv[i], "--ants=", 7)) {
+            int na = atoi(argv[i] + 7);
+            if (na == 1 || na == 2 || na == 4) comb_ants = na;
+            else { fprintf(stderr, "join: --ants=1|2|4\n"); ok = 0; }
+        }
     }
+    c->comb_ants = comb_ants;
     c->secs = secs;
     c->live_tx = live;
     c->session = argc > 2 && !strcmp(argv[2], "--session");
@@ -1349,11 +1378,12 @@ int cmd_join(int argc, char **argv) {
         ok = 0;
     }
     if (ant == 2u || ant == 3u || g_join_spi_port == AR8030_S2_RX_5G_SPI_PORT) fe.rx_mute = 0u; /* it is for ant 0 and 1 */
-    if (both && stream_f && ant < 2u && fe.rx_mute) stream_f |= S2_STREAM_F_BOTH;
+    if (comb_ants == 4 && stream_f && fe.rx_mute) stream_f |= S2_STREAM_F_QUAD;
+    else if (comb_ants == 2 && stream_f && ant < 2u && fe.rx_mute) stream_f |= S2_STREAM_F_BOTH;
     if (!ok || !assets || lat < -100000 || lat > 4 * 122880 || c->ul_us < 0.0 || c->ul_us > 20000.0) {
         fprintf(stderr, "usage: fpvos_view join --assets=DIR [--bind] [--channel=N] [--tx-gain=0x80] [--live-tx]\n"
                         "         [--ant=auto|N] [--dl-hz=HZ] [--ul-rel=HZ] [--chan-off=HZ] [--conj] [--latency=TICKS]\n"
-                        "         [--ul-us=US] [--slots=A,B] [--seconds=N] [--mcs=-1|0|3|5|6|8|10|auto[:MAX]] [--no-rx-mute] [--no-seek] [--no-both] [--rxdfe-report]\n");
+                        "         [--ul-us=US] [--slots=A,B] [--seconds=N] [--mcs=-1|0|3|5|6|8|10|auto[:MAX]] [--no-rx-mute] [--no-seek] [--no-both|--both|--quad|--ants=1|2|4] [--rxdfe-report]\n");
         free(c);
         return 2;
     }
