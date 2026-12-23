@@ -197,7 +197,7 @@ struct __attribute__((packed)) fpvs_rsp {
 static struct s2_dwc3_dev g_usb;
 static uint32_t g_cyc_per_ms;
 static uint32_t g_ms_last_cyc, g_ms_rem_cyc, g_ms_now;
-static uint32_t g_ipc_bump;
+static uint32_t g_ipc_bump, g_ipc_last_ms;
 static uint8_t  g_scratch[MAX_SHM_XFER];
 
 static uint32_t ap_now_ms(void);
@@ -353,12 +353,19 @@ static uint32_t ap_now_ms(void) {
     return g_ms_now;
 }
 
+static void ap_ipc_stub_poll_periodic(void) {
+    uint32_t now = ap_now_ms();
+    if (g_ipc_bump != 0u && now == g_ipc_last_ms) return;
+    g_ipc_last_ms = now;
+    ap_ipc_stub_poll();
+}
+
 static void ap_delay_ms(uint32_t ms) {
-    uint32_t fallback = g_cyc_per_ms + (g_cyc_per_ms >> 2);
+    uint32_t fallback = g_cyc_per_ms ? g_cyc_per_ms : AP_CYC_PER_MS;
     for (uint32_t i = 0u; i < ms; i++) {
-        ap_ipc_stub_poll();
         uint32_t bb0 = fpvos_sched_lin(REG32(BB_TIMER_0));
         uint32_t c0  = cm7_cycles();
+        ap_ipc_stub_poll_periodic();
         while (bb_since(bb0) < 122880u && (uint32_t)(cm7_cycles() - c0) < fallback) {
             (void)s2_dwc3_poll(&g_usb);
         }
@@ -489,8 +496,8 @@ static uint32_t tune_5g(uint32_t nf, uint32_t bw_arg, uint32_t *out_ms) {
     uint32_t bw_hi = (bw == 4u || bw == 5u) ? (bw << 16) : (REG32(G3_SCAN_SLOT0_A) & 0xffff0000u);
     if (bw_hi == 0u) bw_hi = (4u << 16);
 
-    uint32_t cur = 0u, ms = 0u;
-    for (; ms < 3200u; ms++) {
+    uint32_t cur = 0u, t0 = ap_now_ms(), ms = 0u;
+    while ((ms = (uint32_t)(ap_now_ms() - t0)) < 2000u) {
         if (REG32(G3_SCAN_SLOT0_A) != (bw_hi | nf)) {
             if (bw == 4u || bw == 5u) REG32(G3_SCAN_SLOT1_BW) = bw;
             uint32_t flg = REG32(G3_SCAN_SLOT1_A) & 0x0000ffffu;
@@ -2026,7 +2033,7 @@ int main(void) {
     for (;;) {
         (void)s2_dwc3_poll(&g_usb);
         (void)ap_now_ms();
-        ap_ipc_stub_poll();
+        ap_ipc_stub_poll_periodic();
 
         if (g_usb.configured) {
             if (!g_usb.ep1_out_busy && !g_usb.ep1_out_done) {
