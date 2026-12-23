@@ -77,7 +77,7 @@ static inline uint32_t fpvos_loop_check(uint32_t head, const uint32_t *msg) {
 
 /* An order has arrived, its message in `in`. They come one after the other; one that is not taken is not reported, and the
  * host sends it again. Returns 1 if taken. */
-static inline uint32_t fpvos_loop_order(fpvos_reply_loop *l, uint32_t head) {
+FPVOS_LOOP_FN uint32_t fpvos_loop_order(fpvos_reply_loop *l, uint32_t head) {
     const uint32_t kind = head & 0xffu, count = head >> 8 & 0xffu, no = head >> 16;
     if (no != ((l->last + 1u) & 0xffffu)) return 0u;
     if (kind < FPVOS_SAY_STOP && l->in[FPVOS_LOOP_WORDS] != fpvos_loop_check(head, l->in)) {

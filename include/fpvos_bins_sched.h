@@ -86,8 +86,12 @@ typedef struct {
     uint32_t place;
 } fpvos_bins_step;
 
+#ifndef FPVOS_BINS_FN
+#define FPVOS_BINS_FN       static inline
+#endif
+
 /* Symbol 0's window of some burst lies at at / 4096 of block `seq`. */
-static inline void fpvos_bins_order(fpvos_bins_sched *s, uint32_t seq, int32_t at, int32_t period) {
+FPVOS_BINS_FN void fpvos_bins_order(fpvos_bins_sched *s, uint32_t seq, int32_t at, int32_t period) {
     if (period < FPVOS_BINS_SYMS * FPVOS_BINS_SYMBOL * FPVOS_BINS_ONE || seq == 0u) {
         s->on = s->run = s->renew = 0u;
         return;
@@ -99,7 +103,7 @@ static inline void fpvos_bins_order(fpvos_bins_sched *s, uint32_t seq, int32_t a
 }
 
 /* Block `seq` is next. Returns 0 if it is to stay samples. */
-static inline int fpvos_bins_next(fpvos_bins_sched *s, uint32_t seq, fpvos_bins_step *o) {
+FPVOS_BINS_FN int fpvos_bins_next(fpvos_bins_sched *s, uint32_t seq, fpvos_bins_step *o) {
     const int32_t block = FPVOS_BINS_BLOCK * FPVOS_BINS_ONE;
     int32_t gone = (int32_t)(seq - s->seq);
     s->seq = seq;

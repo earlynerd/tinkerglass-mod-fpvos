@@ -92,6 +92,7 @@
     "l1c_rfc_cmd_base": 1933541888,
     "l1c_rxdfe_desc_axi": 1897983360,
     "l1c_rxdfe_idx_axi": 1897924612,
+    "l1c_rxdfe_cal_table_axi": 1897982800,
     "l1c_carrier_state_axi": 1898419952,
     "l1c_carrier_dc_axi": 1898303416,
     "l1c_iq_cal_shm": 1931036912,
@@ -121,6 +122,9 @@
     "dsp_maps2_base": 1932394496,
     "dsp_magic": 1146507334,
     "rfc_spi_base": 1375766528,
+    "rfc_spi_stride": 2048,
+    "rfc_spi_companion_base": 1376780288,
+    "rfc_spi_companion_stride": 4096,
     "l1c_rx_gain_word": 1898364968,
     "l1c_rx_gain_table_ptr": 1898365152
   }

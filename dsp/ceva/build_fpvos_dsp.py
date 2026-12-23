@@ -51,13 +51,14 @@ REPLY_CP, REPLY_TONES, REPLY_WORDS = 32, 216, 12
 MB_COMB = 0x138                 # not 0: take what op 5 gathered. The same in C, bit for bit: include/fpvos_combine.h
 MB_MEAN_OF, MB_MEAN_BY = 0x13C, 0x140    # a bit for each tenth of the block the mean is made of, and 2^26 / their samples
 MEAN_BY = (1 << 26) // 560
-COV, WEIGHTS = 0x3C0, 0x450     # of each quarter of a block 9 words, FPVOS_COMB_RAW_WORDS; and 3: two weights, the offset
-PARTS, COV_BYTES, WEIGHTS_BYTES = 4, 36, 12
+COV, WEIGHTS = 0x3C0, 0x5C0     # 2-ant: 4x9 words, 4-ant: 4x29 words; WEIGHTS: 4x5 words (less, w0..w3)
+PARTS, COV_BYTES, COV4_BYTES, WEIGHTS_BYTES = 4, 36, 116, 20
 UP, NUM_AT = 0x12C, 0x134        # the burst's shift; where the next symbol's pilots' sum goes
 FFT_IN, FFT_OUT, FFT_LEFT, FFT_ARG = 0x180, 0x184, 0x188, 0x18C     # op_bins's own cells: the next window, its place, how many more
 OP_RING_BLOCK, OP_RESAMPLE, OP_BINS = 1, 2, 3
 OPS = {OP_RING_BLOCK: "op_ring_block", OP_RESAMPLE: "op_resample", OP_BINS: "op_bins"}
-OP_GATHER = 5                   # two antennas' samples and COV; then the bridge writes WEIGHTS, and one of the ops 2..4 with MB_COMB set
+OP_GATHER = 5                   # two antennas' 16-bit samples and COV; then WEIGHTS, and ops 2..4 with MB_COMB=1
+OP_GATHER4 = 7                  # four antennas' 4x8-bit packed samples and 4x4 COV; then WEIGHTS, and ops 2..4 with MB_COMB=2
 OP_SEEK = 4                     # op_bins without symbols (a3 = 0), and then the numbers for finding the air unit to a1
 
 # One block of the IQ dump ring: 11,200 samples at 11.2 MS/s, each followed by a zero word of the antenna that is off
@@ -126,8 +127,8 @@ DMEM_USE = [(0x100, 0x190), (INFO, ALL1 + 4), (WORDS.half, WORDS.cells_end), (CO
             (BINS, BINS + BINS_MAX * 2048), (HEAD, HEAD + 3 * HEAD_STEP), (OUT, OUT + OUT_BYTES),
             (FFT_TABLES.base_dmem, FFT_TABLES.base_dmem + len(FFT_TABLES.blob)), (KEEP, KEEP + 12 * ROW),
             (WORDS.decode, WORDS.decode + len(WORDS.code_blob)),
-            (kern.CLEAN_FFT_SCRATCH_A, kern.CLEAN_FFT_SCRATCH_A + 2048), (TURNED, TURNED + 2048), (SUMS, SUMS + 256), (TAB, TAB + TAB_WORDS * 4), (RAW, RAW + RING_BLOCK), (IQ - HIST * 4, IQ + RING_BLOCK // 2),
-            (X8 - HIST * 4, X8 + RING_BLOCK // 2), (ROWS, ROWS + 144 * 64), (COEF, COEF + PHASES * TAPS * 64),
+            (kern.CLEAN_FFT_SCRATCH_A, kern.CLEAN_FFT_SCRATCH_A + 2048), (TURNED, TURNED + 2048), (SUMS, SUMS + 256), (TAB, TAB + TAB_WORDS * 4), (RAW, RAW + RING_BLOCK + 128), (IQ - HIST * 4, IQ + RING_BLOCK // 2),
+            (X8 - HIST * 4, X8 + RING_BLOCK // 2 + 64), (ROWS, ROWS + 144 * 64), (COEF, COEF + PHASES * TAPS * 64),
             (0x7D000, 0x7F000)]     # the last: the transpose's scratch and the stack
 assert all(a[1] <= b[0] for a, b in zip(DMEM_USE, DMEM_USE[1:]))
 
@@ -772,9 +773,9 @@ def emit_combine(a: ca.CevaAsm) -> None:
     assert size % (64 * at_once) == 0
     for p in range(PARTS):
         for i in range(2):
-            load(a, WEIGHTS + WEIGHTS_BYTES * p + 4 * i, 0)
+            load(a, WEIGHTS + WEIGHTS_BYTES * p + 4 + 4 * i, 0)
             fill(a, 0, f"vi{10 + i}")
-        load(a, WEIGHTS + WEIGHTS_BYTES * p + 8, 0)     # the offset waits in memory: all twelve vectors are taken
+        load(a, WEIGHTS + WEIGHTS_BYTES * p, 0)         # the offset waits in memory: all twelve vectors are taken
         fill(a, 0, "vi0")
         a.mov32_r(SUMS, 3)
         a.nop(3)
@@ -810,6 +811,458 @@ def emit_combine(a: ca.CevaAsm) -> None:
     a.vxor("vi3", "vi3", "vi3")
     a.nop(2)
     copy(X8 + RING_BLOCK // 2 - HIST * 4, IQ + RING_BLOCK // 2 - HIST * 4, "comb_after")    # X8 does not outlive the block
+
+
+Q4_VECS = 88                    # 1,408 measured samples per quarter = 88 x 16-sample vectors
+Q4_BYTES = Q4_VECS * 64         # 5,632 B per antenna in X8 scratch during OP_GATHER4
+COMB4_PAIRS = ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3))
+
+
+def emit_sum16_inline(a: ca.CevaAsm, label: str) -> None:
+    """Inline leaf helper (0 nested calls): a5 = sum of 16 uint32 words at (r1)+."""
+    a.mov32_d(0, 5)
+    repeat(a, 16, f"{label}_end")
+    a.ldw(1, 2, post_inc=True)
+    a.nop(4)
+    a.label(f"{label}_end")
+    a.add(5, 2, 5)
+    a.nop(4)
+
+
+def emit_sub_unpack4_q(a: ca.CevaAsm, label: str = "sub_unpack4_q") -> None:
+    """Unpack one quarter's 88 measured 16-sample 4x8-bit groups from r0 to X8 + a * Q4_BYTES (b8 << 4)."""
+    a.label(label)
+    a.mov32_r(X8, 1)
+    a.mov32_r(X8 + Q4_BYTES, 2)
+    a.mov32_r(X8 + 2 * Q4_BYTES, 3)
+    a.mov32_r(X8 + 3 * Q4_BYTES, 4)
+    a.mov32_r(64, "s0")
+    a.mov32_r(192, "s1")        # skip 128 B unmeasured group after second 64 B vector
+    a.mov32_d(0xFF000000, 0, unsigned=True)
+    a.nop(4)
+    a.vmova_a0_vc0()
+    a.nop(2)
+    a.vfill(0, "vo2")
+    a.mov32_d(0x0000FF00, 0, unsigned=True)
+    a.nop(4)
+    a.vmova_a0_vc0()
+    a.nop(2)
+    a.vfill(0, "vo3")
+    a.vmovi(-4, 0)
+    a.vmovi(8, 1)
+    a.vmovi(-8, 2)
+    a.vmovi(16, 3)
+    repeat(a, Q4_VECS // 2, f"{label}_end")
+    for k in range(4):
+        a.vlddw(0, "vi8", mode="s0" if k % 2 == 0 else "s1")
+        a.nop(1)
+        a.vshift("vi8", 3, "vi9", logical=True)
+        a.vshift("vi8", 1, "vi10", logical=True)
+        a.vand("vi8", "vo2", "vi11")
+        a.vshift("vi8", 2, "vo0", logical=True)
+        a.vand("vi9", "vo2", "vi9")
+        a.vand("vi10", "vo3", "vi10")
+        a.vand("vo0", "vo3", "vo0")
+        a.nop(1)
+        a.vadd32("vi9", "vi10", "vi9")
+        a.vadd32("vi11", "vo0", "vi11")
+        a.nop(2)
+        a.vshiftw("vi9", 0, f"vi{k}", logical=False)
+        a.vshiftw("vi11", 0, f"vi{4 + k}", logical=False)
+    a.nop(2)
+    a.vtransdw(0, 1, 2, 3, 0, "vi8", "vi9", 0)
+    a.vtransdw(0, 1, 2, 3, 2, "vi8", "vi9", 1)
+    a.vtransdw(0, 1, 2, 3, 4, "vi10", "vi11", 0)
+    a.vtransdw(0, 1, 2, 3, 6, "vi10", "vi11", 1)
+    a.vstdw("vi8", 1, mode="s0")
+    a.vstdw("vi9", 3, mode="s0")
+    a.vstdw("vi10", 1, mode="s0")
+    a.vstdw("vi11", 3, mode="s0")
+    a.vtransdw(4, 5, 6, 7, 0, "vi8", "vi9", 0)
+    a.vtransdw(4, 5, 6, 7, 2, "vi8", "vi9", 1)
+    a.vtransdw(4, 5, 6, 7, 4, "vi10", "vi11", 0)
+    a.vtransdw(4, 5, 6, 7, 6, "vi10", "vi11", 1)
+    a.vstdw("vi8", 2, mode="s0")
+    a.vstdw("vi9", 4, mode="s0")
+    a.vstdw("vi10", 2, mode="s0")
+    a.label(f"{label}_end")
+    a.vstdw("vi11", 4, mode="s0")
+    a.nop(2)
+    a.ret()
+    a.nop(2)
+
+
+def emit_sub_seen_clip_mean1(a: ca.CevaAsm, label: str = "sub_seen_clip_mean1") -> None:
+    """One antenna (88 vectors at r0): ORs abs-like bits into vo0, stores sum_I/Q to (r5)+ and clip count to (r6)."""
+    a.label(label)
+    a.mov32_r(64, "s0")
+    a.mov32_d(0x78407840, 0, unsigned=True)   # 0x8000 - 0x07c0 per 16-bit halfword
+    a.nop(4)
+    a.vmova_a0_vc0()
+    a.nop(2)
+    a.vfill(0, "vo2")
+    a.vmovi(-15, 0)
+    a.vmovi(16, 1)
+    a.vmovi(-16, 2)
+    for v in ("vi8", "vi9", "vi10"):
+        a.vxor(v, v, v)
+    repeat(a, Q4_VECS // 2, f"{label}_end")
+    a.vlddw(0, "vi0", mode="s0")
+    a.vlddw(0, "vi1", mode="s0")
+    a.vadd16("vi0", "vi1", "vi2")
+    a.vshiftw("vi0", 0, "vi3", logical=False)
+    a.vshiftw("vi1", 0, "vi4", logical=False)
+    a.vshift("vi2", 1, "vi5")
+    a.vshift("vi2", 2, "vi6")
+    a.vxor("vi0", "vi3", "vi0")
+    a.vxor("vi1", "vi4", "vi1")
+    a.vshift("vi5", 2, "vi5")
+    a.vadd32("vi9", "vi6", "vi9")
+    a.vadd16("vi0", "vo2", "vi3")
+    a.vadd16("vi1", "vo2", "vi4")
+    a.vadd32("vi8", "vi5", "vi8")
+    a.vand("vi0", "vi1", "vi7")
+    a.vxor("vi0", "vi1", "vi0")
+    a.vshiftw("vi3", 0, "vi3", logical=True)
+    a.vshiftw("vi4", 0, "vi4", logical=True)
+    a.vxor("vi0", "vi7", "vi0")
+    a.nop(1)
+    a.vadd16("vi3", "vi4", "vi3")
+    a.vand("vo0", "vi0", "vi7")
+    a.vxor("vo0", "vi0", "vo0")
+    a.vadd16("vi10", "vi3", "vi10")
+    a.label(f"{label}_end")
+    a.vxor("vo0", "vi7", "vo0")
+    a.nop(3)
+    a.mov32_r(SUMS, 1)
+    a.nop(3)
+    a.vstdw("vi8", 1, mode="s0")
+    a.vstdw("vi9", 1, mode="s0")
+    a.vstdw("vi10", 1, mode="s0")
+    a.nop(2)
+    a.mov32_r(SUMS, 1)
+    a.nop(3)
+    emit_sum16_inline(a, f"{label}_si")
+    a.stw(5, 5, post_inc=True)
+    emit_sum16_inline(a, f"{label}_sq")
+    a.stw(5, 5, post_inc=True)
+    emit_sum16_inline(a, f"{label}_sc")
+    a.shift(5, -16, 6, logical=True)
+    a.mov32_d(0xFFFF, 7)
+    a.nop(4)
+    a.band(7, 5)
+    a.nop(5)
+    a.add(5, 6, 5)
+    a.nop(5)
+    a.stw(5, 6)
+    a.nop(2)
+    a.ret()
+    a.nop(2)
+
+
+def emit_sub_shift_all4(a: ca.CevaAsm, label: str = "sub_shift_all4") -> None:
+    """Shift all 4 * 88 vectors at X8 left in-place by vc0 (logical)."""
+    a.label(label)
+    a.mov32_r(X8, 0)
+    a.mov32_r(X8, 1)
+    a.mov32_r(64, "s0")
+    repeat(a, 4 * Q4_VECS // 2, f"{label}_end")
+    a.vlddw(0, "vi0", mode="s0")
+    a.pkt(ca.enc_vb_vshiftw("vi0", 0, "vi0", logical=True), ca.enc_vlddw(0, "vi1", mode="s0", unit=1))
+    a.pkt(ca.enc_vstdw("vi0", 1, mode="s0"), ca.enc_vb_vshiftw("vi1", 0, "vi1", logical=True))
+    a.label(f"{label}_end")
+    a.vstdw("vi1", 1, mode="s0")
+    a.nop(2)
+    a.ret()
+    a.nop(2)
+
+
+def emit_sub_pow1(a: ca.CevaAsm, label: str = "sub_pow1") -> None:
+    """Real power of 88 shifted vectors at r0 -> store to (r5)+."""
+    a.label(label)
+    a.mov32_r(64, "s0")
+    a.vxor("vi8", "vi8", "vi8")
+    repeat(a, Q4_VECS // 2, f"{label}_end")
+    a.vlddw(0, "vi0", mode="s0")
+    a.vlddw(0, "vi1", mode="s0")
+    a.vmpyxp_conj("vi0", "vi0", "vi0")
+    a.vmpyxp_conj("vi1", "vi1", "vi1")
+    a.nop(3)
+    a.vadd32("vi8", "vi0", "vi8")
+    a.nop(2)
+    a.label(f"{label}_end")
+    a.vadd32("vi8", "vi1", "vi8")
+    a.nop(3)
+    a.mov32_r(SUMS, 1)
+    a.nop(3)
+    a.vstdw("vi8", 1)
+    a.nop(2)
+    emit_sum16_inline(a, f"{label}_s")
+    a.stw(5, 5, post_inc=True)
+    a.nop(2)
+    a.ret()
+    a.nop(2)
+
+
+def emit_sub_cross1(a: ca.CevaAsm, label: str = "sub_cross1") -> None:
+    """Complex cross-sum of 88 shifted vectors at r0 * conj(r1) -> store re, im to (r5)+."""
+    a.label(label)
+    a.mov32_r(64, "s0")
+    a.vmovi(16, 1)
+    a.vmovi(-16, 2)
+    a.vxor("vi8", "vi8", "vi8")
+    a.vxor("vi9", "vi9", "vi9")
+    repeat(a, Q4_VECS // 2, f"{label}_end")
+    a.pkt(ca.enc_vlddw(0, "vi0", mode="s0", unit=0), ca.enc_vlddw(1, "vi2", mode="s0", unit=1))
+    a.pkt(ca.enc_vlddw(0, "vi1", mode="s0", unit=0), ca.enc_vlddw(1, "vi3", mode="s0", unit=1))
+    a.vmpyxp_conj("vi0", "vi2", "vi4")
+    a.vmpyxp_conj("vi1", "vi3", "vi6")
+    a.nop(3)
+    a.vshift("vi4", 1, "vi5")
+    a.vshift("vi6", 1, "vi7")
+    a.vshift("vi4", 2, "vi4")
+    a.vshift("vi6", 2, "vi6")
+    a.vshift("vi5", 2, "vi5")
+    a.vshift("vi7", 2, "vi7")
+    a.vadd32("vi9", "vi4", "vi9")
+    a.vadd32("vi8", "vi5", "vi8")
+    a.nop(1)
+    a.vadd32("vi9", "vi6", "vi9")
+    a.label(f"{label}_end")
+    a.vadd32("vi8", "vi7", "vi8")
+    a.nop(3)
+    a.mov32_r(SUMS, 1)
+    a.nop(3)
+    a.vstdw("vi8", 1, mode="s0")
+    a.vstdw("vi9", 1, mode="s0")
+    a.nop(2)
+    a.mov32_r(SUMS, 1)
+    a.nop(3)
+    emit_sum16_inline(a, f"{label}_sr")
+    a.stw(5, 5, post_inc=True)
+    emit_sum16_inline(a, f"{label}_si")
+    a.stw(5, 5, post_inc=True)
+    a.nop(2)
+    a.ret()
+    a.nop(2)
+
+
+def emit_measure4(a: ca.CevaAsm) -> None:
+    """4-antenna 8-bit covariance, DC sums, and clip counts to COV (4 x 29 words): fpvos_comb_measure4().
+    Runs inline inside op_gather4 (depth 0) and calls only leaf subroutines (depth 1 -> hardware lr safe)."""
+    q_raw = RING_BLOCK // PARTS
+    for cell, val in ((FFT_IN, RAW), (FFT_OUT, COV), (FFT_LEFT, PARTS)):
+        a.mov32_d(val, 0)
+        store(a, 0, cell)
+    a.label("gather4_q")
+    load(a, FFT_IN, 0)
+    a.nop(1)
+    a.mov_d_to_r(0, 0)
+    a.nop(3)
+    a.call_label("sub_unpack4_q")
+    a.nop(2)
+    a.vxor("vo0", "vo0", "vo0")
+    a.nop(2)
+    for ant in range(4):
+        load(a, FFT_OUT, 2)
+        a.mov32_d(4 * (17 + 2 * ant), 3)
+        a.mov32_d(4 * (25 + ant), 4)
+        a.nop(5)
+        a.add(2, 3, 3)
+        a.add(2, 4, 4)
+        a.nop(5)
+        a.mov_d_to_r(5, 3)
+        a.mov_d_to_r(6, 4)
+        a.mov32_r(X8 + ant * Q4_BYTES, 0)
+        a.nop(3)
+        a.call_label("sub_seen_clip_mean1")
+        a.nop(2)
+    a.vxor("vi5", "vi5", "vi5")
+    a.nop(2)
+    a.vxor("vo0", "vi5", "vi4")
+    a.nop(2)
+    emit_highest_of(a, 1024, 0)
+    a.add_imm(7, 3, 7)
+    load(a, FFT_OUT, 2)
+    a.nop(5)
+    a.mov_d_to_r(5, 2)
+    a.nop(4)
+    a.stw(7, 5, post_inc=True)
+    a.mov_a_to_a(0, 7)
+    a.nop(5)
+    a.vmova_a0_vc0()
+    a.nop(3)
+    a.call_label("sub_shift_all4")
+    a.nop(2)
+    load(a, FFT_OUT, 2)
+    a.nop(1)
+    a.add_imm(2, 4, 2)
+    a.nop(5)
+    a.mov_d_to_r(5, 2)
+    a.nop(3)
+    for ant in range(4):
+        a.mov32_r(X8 + ant * Q4_BYTES, 0)
+        a.nop(3)
+        a.call_label("sub_pow1")
+        a.nop(2)
+    for i, j in COMB4_PAIRS:
+        a.mov32_r(X8 + i * Q4_BYTES, 0)
+        a.mov32_r(X8 + j * Q4_BYTES, 1)
+        a.nop(3)
+        a.call_label("sub_cross1")
+        a.nop(2)
+    for cell, step in ((FFT_IN, q_raw), (FFT_OUT, COV4_BYTES)):
+        load(a, cell, 2)
+        a.mov32_d(step, 3)
+        a.nop(5)
+        a.add(2, 3, 2)
+        a.nop(5)
+        store(a, 2, cell)
+    load(a, FFT_LEFT, 2)
+    a.nop(1)
+    a.sub_imm(2, 1, 2)
+    a.nop(5)
+    store(a, 2, FFT_LEFT)
+    a.cmp_eq_zero(2, pr=0)
+    a.nop(3)
+    a.br("gather4_done", cc="pr0")
+    a.nop(2)
+    jump(a, "gather4_q")
+    a.label("gather4_done")
+    a.nop(2)
+
+
+def emit_combine4(a: ca.CevaAsm) -> None:
+    """Weighted sum of 4x8-bit packed RAW to X8, behind previous block's history: fpvos_comb_add4().
+    Strictly leaf (zero nested SQ.call -> safe on single-lr CEVA-XC silicon)."""
+    copy = lambda src, dst, name: rows(a, name, [src], dst, lambda: (a.vadd16("vi0", "vi3", "vi2"), a.nop(2)), HIST * 4 // 64)
+    a.vxor("vi3", "vi3", "vi3")
+    a.nop(2)
+    copy(IQ - HIST * 4, X8 - HIST * 4, "comb4_before")
+    q_raw, q_out = RING_BLOCK // PARTS, RING_BLOCK // 2 // PARTS
+    for cell, val in ((FFT_IN, RAW), (FFT_OUT, X8), (FFT_ARG, WEIGHTS), (FFT_LEFT, PARTS)):
+        a.mov32_d(val, 0)
+        store(a, 0, cell)
+    a.label("comb4_q")
+    load(a, FFT_IN, 6)
+    load(a, FFT_OUT, 7)
+    load(a, FFT_ARG, 8)
+    a.nop(1)
+    a.add_imm(6, 64, 9)
+    a.mov_d_to_r(0, 6)
+    a.mov_d_to_r(2, 7)
+    a.mov_d_to_r(4, 8)
+    a.nop(4)
+    a.mov_d_to_r(1, 9)
+    a.nop(3)
+    # Build SUMS+0 = less[16], SUMS+64 = [w0, w2]x8, SUMS+128 = [w1, w3]x8
+    a.ldw(4, 0, post_inc=True)          # less
+    a.ldw(4, 2, post_inc=True)          # w0 (a1 is clobbered by repeat())
+    a.ldw(4, 3, post_inc=True)          # w1
+    a.ldw(4, 4, post_inc=True)          # w2
+    a.ldw(4, 5, post_inc=True)          # w3
+    a.nop(4)
+    a.vmova_a0_vc0()
+    a.mov32_r(SUMS, 5)
+    a.nop(2)
+    a.vfill(0, "vi0")
+    a.nop(2)
+    a.vstdw("vi0", 5)
+    a.mov32_r(SUMS + 64, 5)
+    a.mov32_r(SUMS + 128, 6)
+    repeat(a, 8, "comb4_wfill")
+    a.stw(2, 5, post_inc=True)
+    a.stw(4, 5, post_inc=True)
+    a.stw(3, 6, post_inc=True)
+    a.label("comb4_wfill")
+    a.stw(5, 6, post_inc=True)
+    a.nop(3)
+    a.mov32_r(SUMS, 3)
+    a.mov32_r(SUMS + 64, 5)
+    a.mov32_r(SUMS + 128, 6)
+    a.mov32_r(64, "s0")
+    a.mov32_r(128, "s1")
+    a.mov32_r(0xFFFFFFA0, "s2")         # -96
+    a.mov32_r(96, "s3")
+    a.nop(3)
+    a.vlddw(5, "vi10")                  # W02 = [w0, w2, ...]
+    a.vlddw(6, "vi11")                  # W13 = [w1, w3, ...]
+    a.mov32_d(0xFF000000, 0, unsigned=True)
+    a.nop(4)
+    a.vmova_a0_vc0()
+    a.nop(2)
+    a.vfill(0, "vo2")
+    a.mov32_d(0x0000FF00, 0, unsigned=True)
+    a.nop(4)
+    a.vmova_a0_vc0()
+    a.nop(2)
+    a.vfill(0, "vo3")
+    a.vmovi(8, 1)
+    a.vmovi(-8, 2)
+    a.vmovi(16, 3)
+    # 88 iterations x 32 samples = 2,816 samples (covers all 2,800 samples of quarter p; next quarter overwrites 16-sample tail)
+    repeat(a, 88, "comb4_end")
+    for k, step in enumerate(("s1", "s2", "s1", "s3")):
+        a.pkt(ca.enc_vlddw(0, "vi8", mode=step, unit=0, vu=0), ca.enc_vlddw(1, "vi8", mode=step, unit=1, vu=1))
+        a.nop(1)
+        a.vshift("vi8", 3, "vi9", logical=True)
+        a.vshift("vi8", 1, "vi5", logical=True)
+        a.vand("vi8", "vo2", "vi4")
+        a.vshift("vi8", 2, "vi6", logical=True)
+        a.vand("vi9", "vo2", "vi9")
+        a.vand("vi5", "vo3", "vi5")
+        a.vand("vi6", "vo3", "vi6")
+        a.nop(1)
+        a.vadd32("vi9", "vi5", "vi9")               # P02_q8 = b8 << 8 = 16 * s12
+        a.vadd32("vi4", "vi6", "vi4")               # P13_q8 = b8 << 8 = 16 * s12
+        a.nop(2)
+        a.vmpyxp("vi9", "vi10", "vi9", conj=False)
+        a.vmpyxp("vi4", "vi11", "vi4", conj=False)
+        a.nop(4)
+        a.vadd16("vi9", "vi4", f"vi{k}")            # S[k] = [P0+P1, P2+P3, ...]
+    a.nop(2)
+    a.vtransdw(0, 1, 2, 3, 0, "vi8", "vi9", 0)
+    a.vtransdw(0, 1, 2, 3, 2, "vo0", "vo1", 0)
+    a.nop(1)
+    a.vadd16("vi8", "vi9", "vi4")                   # T0 = P0+P1+P2+P3
+    a.vadd16("vo0", "vo1", "vi5")                   # T1
+    a.vtransdw(0, 1, 2, 3, 4, "vi8", "vi9", 0)
+    a.vtransdw(0, 1, 2, 3, 6, "vo0", "vo1", 0)
+    a.nop(1)
+    a.vadd16("vi8", "vi9", "vi6")                   # T2
+    a.vadd16("vo0", "vo1", "vi7")                   # T3
+    a.vlddw(3, "vi0")                               # less
+    a.nop(1)
+    a.vtransdw(4, 5, 6, 7, 0, "vi8", "vi9", 0)
+    a.vtransdw(4, 5, 6, 7, 2, "vi8", "vi9", 1)
+    a.nop(2)
+    a.vsub16("vi8", "vi0", "vi8")
+    a.vsub16("vi9", "vi0", "vi9")
+    a.vstdw("vi8", 2, mode="s0")
+    a.label("comb4_end")
+    a.vstdw("vi9", 2, mode="s0")
+    a.nop(2)
+    for cell, step in ((FFT_IN, q_raw), (FFT_OUT, q_out), (FFT_ARG, WEIGHTS_BYTES)):
+        load(a, cell, 2)
+        a.mov32_d(step, 3)
+        a.nop(5)
+        a.add(2, 3, 2)
+        a.nop(5)
+        store(a, 2, cell)
+    load(a, FFT_LEFT, 2)
+    a.nop(1)
+    a.sub_imm(2, 1, 2)
+    a.nop(5)
+    store(a, 2, FFT_LEFT)
+    a.cmp_eq_zero(2, pr=0)
+    a.nop(3)
+    a.br("comb4_done", cc="pr0")
+    a.nop(2)
+    jump(a, "comb4_q")
+    a.label("comb4_done")
+    a.vxor("vi3", "vi3", "vi3")
+    a.nop(2)
+    copy(X8 + RING_BLOCK // 2 - HIST * 4, IQ + RING_BLOCK // 2 - HIST * 4, "comb4_after")
 
 
 def emit_seek(a: ca.CevaAsm) -> None:
@@ -1614,6 +2067,10 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     a.nop(3)
     a.br("op_gather", cc="pr0")
     a.nop(1)
+    a.cmp_eq_imm4(1, OP_GATHER4, pr=0)
+    a.nop(3)
+    a.br("op_gather4", cc="pr0")
+    a.nop(1)
     a.cmp_eq_imm4(1, OP_REPLY, pr=0)
     a.nop(3)
     a.br("op_reply", cc="pr0")
@@ -1666,10 +2123,37 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     a.br("done")
     a.nop(2)
 
+    # a0 = the block in the ring, 4 antennas packed 4x8-bit (89,600 B)
+    a.label("op_gather4")
+    a.mov32_r(IQ + RING_BLOCK // 2 - HIST * 4, 0)
+    a.mov32_r(IQ - HIST * 4, 1)
+    a.mov32_r(64, "s0")
+    a.nop(3)
+    for _ in range(HIST * 4 // 64):
+        a.vlddw(0, "vi0", mode="s0")
+        a.nop(1)
+        a.vstdw("vi0", 1, mode="s0")
+    a.nop(2)
+    load_arg(a, 0, 0)
+    a.mov32_d(RAW, 1)
+    a.mov32_d(RING_BLOCK, 2)
+    dma(a, "dma_in")
+    emit_measure4(a)
+    a.br("done")
+    a.nop(2)
+
     def resample(name: str) -> None:    # a0 = the block in the ring; 350 vectors to OUT
         load(a, MB_COMB, 1)
         if_zero(a, 1, f"{name}_one")
+        a.cmp_eq_imm4(1, 2, pr=0)
+        a.nop(3)
+        a.br(f"{name}_four", cc="pr0")
+        a.nop(2)
         a.call_label("combine")
+        a.nop(2)
+        jump(a, f"{name}_x8")
+        a.label(f"{name}_four")
+        a.call_label("combine4")
         a.nop(2)
         jump(a, f"{name}_x8")
         a.label(f"{name}_one")
@@ -1894,6 +2378,15 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     emit_combine(a)
     a.ret()
     a.nop(2)
+    a.label("combine4")
+    emit_combine4(a)
+    a.ret()
+    a.nop(2)
+    emit_sub_unpack4_q(a)
+    emit_sub_seen_clip_mean1(a)
+    emit_sub_shift_all4(a)
+    emit_sub_pow1(a)
+    emit_sub_cross1(a)
     emit_sub_times8(a, "times8", IQ - HIST * 4, X8 - HIST * 4, RING_BLOCK // 2 + HIST * 4)
     kern.emit_sub_transpose_vtrans(a)
     emit_sub_fir(a, "fir")
@@ -1921,6 +2414,7 @@ class Sim(ceva_sim.CevaSim):
     def _exec_packet(self, idx: int, pc: int) -> int:
         self.cpm.pop(0x24, None)
         n = super()._exec_packet(idx, pc)
+        assert len(self._ret_stack) <= 1, f"nested SQ.call at PC={pc:#x} (depth {len(self._ret_stack)}) clobbers hardware lr on silicon!"
         ctl = self.cpm.get(0x24)
         if ctl:
             ext, dm, size = self.cpm[0x1C], self.cpm[0x20], ctl & 0xFFFFFF
@@ -2014,6 +2508,7 @@ def verify(a: ca.CevaAsm, words: list[int], boot_words: list[int], image: bytes,
     assert at == OUT_BYTES and s.read_u32(d1 + at) == 0
     print(f"resample: {n} packets without the DMA")
     verify_combine(s, job, rnd, src, d1)
+    verify_combine4(s, job, rnd, src, d1)
     before = block()
     job(OP_RESAMPLE, src, d1)
     iq2 = before
@@ -2056,8 +2551,10 @@ def verify_combine(s: Sim, job, rnd: random.Random, src: int, dst: int) -> None:
             r = [rnd.uniform(-1, 1) for _ in range(4)]
             size = 32000 / sum(abs(v) for v in r)
             w.append([int(v * size) for v in r] + [rnd.randint(-700, 700) for _ in range(2)])
-            for m in range(3):
-                s.write_u32(WEIGHTS + WEIGHTS_BYTES * p + 4 * m, w[p][2 * m] & 0xFFFF | (w[p][2 * m + 1] & 0xFFFF) << 16)
+            # Unified WEIGHTS layout: +0=less, +4=w0, +8=w1
+            s.write_u32(WEIGHTS + WEIGHTS_BYTES * p, w[p][4] & 0xFFFF | (w[p][5] & 0xFFFF) << 16)
+            for m in range(2):
+                s.write_u32(WEIGHTS + WEIGHTS_BYTES * p + 4 + 4 * m, w[p][2 * m] & 0xFFFF | (w[p][2 * m + 1] & 0xFFFF) << 16)
         s.write_u32(MB_COMB, 1)
         more = job(OP_RESAMPLE, src, dst)
         s.write_u32(MB_COMB, 0)
@@ -2080,6 +2577,85 @@ def verify_combine(s: Sim, job, rnd: random.Random, src: int, dst: int) -> None:
                 assert (s16(got), s16(got >> 16)) == (s16(sr), s16(si)), f"combined: sample {o} differs"
         before = y
     print(f"two antennas: {packets} packets to gather, {more} to combine and resample, without the DMA, bit-exact")
+
+
+def verify_combine4(s: Sim, job, rnd: random.Random, src: int, dst: int) -> None:
+    """Three blocks of 4x8-bit packed IQ: loud, faint, full-scale clipping, and weighted sum through the resampler."""
+    s16 = lambda v: (v & 0xFFFF) - ((v & 0x8000) << 1)
+    n = RING_BLOCK // 8
+    before = None
+    for tops in ((127, 63, 2, 0), (40, 127, 15, 1), (1, 127, 30, 80)):
+        x = []
+        for k in range(n):
+            top = tops[k * PARTS // n]
+            lo = -top - (top == 127)
+            row = [rnd.randint(lo, top) for _ in range(8)]
+            if top == 127 and k % 5 == 0:
+                row[0], row[1] = -128, 127   # force hard-rail clipping on ANT0
+            x.append(tuple(row))
+            w0 = (row[0] & 0xFF) | ((row[1] & 0xFF) << 8) | ((row[2] & 0xFF) << 16) | ((row[3] & 0xFF) << 24)
+            w1 = (row[4] & 0xFF) | ((row[5] & 0xFF) << 8) | ((row[6] & 0xFF) << 16) | ((row[7] & 0xFF) << 24)
+            s.write_u32(src + 8 * k, w0)
+            s.write_u32(src + 8 * k + 4, w1)
+        packets = job(OP_GATHER4, src)
+        for p in range(PARTS):
+            part = [v for k, v in enumerate(x[p * n // PARTS:(p + 1) * n // PARTS]) if k % 32 < 16]
+            seen, up = 0, 3
+            for v in part:
+                for b in v:
+                    c = b * 16
+                    seen |= c ^ (c >> 31)
+            while up < 9 and seen < 1024:
+                up, seen = up + 1, seen * 2
+            want = [up] + [0] * 28
+            for v in part:
+                vv = [b * 16 for b in v]
+                xx = [c << up for c in vv]
+                for i in range(8):
+                    want[17 + i] += vv[i]
+                    if (vv[i] ^ (vv[i] >> 31)) >= 0x07C0:
+                        want[25 + (i >> 1)] += 1
+                for i in range(4):
+                    want[1 + i] += (xx[2 * i] * xx[2 * i] + xx[2 * i + 1] * xx[2 * i + 1]) >> 15
+                for m, (i, j) in enumerate(COMB4_PAIRS):
+                    want[5 + 2 * m] += (xx[2 * i] * xx[2 * j] + xx[2 * i + 1] * xx[2 * j + 1]) >> 15
+                    want[5 + 2 * m + 1] += (xx[2 * i + 1] * xx[2 * j] - xx[2 * i] * xx[2 * j + 1]) >> 15
+            got = [s.read_u32(COV + COV4_BYTES * p + 4 * m) for m in range(29)]
+            assert got == [w & 0xFFFFFFFF for w in want], (p, [(m, got[m], want[m] & 0xFFFFFFFF) for m in range(29) if got[m] != (want[m] & 0xFFFFFFFF)])
+        w = []
+        for p in range(PARTS):
+            r = [rnd.uniform(-1, 1) for _ in range(8)]
+            size = 24000 / sum(abs(v) for v in r)
+            wp = [int(v * size) for v in r] + [rnd.randint(-700, 700) for _ in range(2)]
+            w.append(wp)
+            s.write_u32(WEIGHTS + WEIGHTS_BYTES * p, (wp[8] & 0xFFFF) | ((wp[9] & 0xFFFF) << 16))
+            for m in range(4):
+                s.write_u32(WEIGHTS + WEIGHTS_BYTES * p + 4 + 4 * m, (wp[2 * m] & 0xFFFF) | ((wp[2 * m + 1] & 0xFFFF) << 16))
+        s.write_u32(MB_COMB, 2)
+        more = job(OP_RESAMPLE, src, dst)
+        s.write_u32(MB_COMB, 0)
+        y = []
+        for k, v in enumerate(x):
+            wp = w[k * PARTS // n]
+            re, im = -wp[8], -wp[9]
+            for i in range(4):
+                a0, b0 = v[2 * i] * 256, v[2 * i + 1] * 256
+                re += (a0 * wp[2 * i] - b0 * wp[2 * i + 1]) >> 15
+                im += (a0 * wp[2 * i + 1] + b0 * wp[2 * i]) >> 15
+            y.append((s16(re), s16(im)))
+        if before:
+            z = before[-HIST:] + y
+            for o in range(5600):
+                at = HIST + o // PHASES * STEP + FIRST[o % PHASES]
+                sr = si = 0
+                for (i, q), (cr, ci) in zip(z[at:at + TAPS], TAPS_Q15[o % PHASES]):
+                    sr += (i * cr + q * ci) >> 15
+                    si += (q * cr - i * ci) >> 15
+                lane = o // PHASES % LANES
+                got = s.read_u32(dst + 4 * (o // (PHASES * LANES) * PHASES * LANES + o % PHASES * LANES + lane))
+                assert (s16(got), s16(got >> 16)) == (s16(sr), s16(si)), f"combined4: sample {o} differs"
+        before = y
+    print(f"four antennas: {packets} packets to gather, {more} to combine and resample, without the DMA, bit-exact")
 
 
 def verify_reply(s: Sim, job, rnd: random.Random, dst: int) -> None:
