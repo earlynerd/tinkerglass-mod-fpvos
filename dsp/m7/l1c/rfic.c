@@ -135,9 +135,43 @@ static int rfic_init_afe_clocks(void)
     }
     if (!locked) return 0;
 
+    /* Enable TX DAC channel clock gates (0x00a0..0x00ac) and cold-boot AFE_TX2 (0x48059600)
+     * analog bias around the global AFE bias enable (0x0200), then immediately power AFE_TX2
+     * back OFF so the TX DAC stays silent until an explicit timed TX burst. */
+    for (uint32_t ch = 0u; ch < 4u; ch++) {
+        S2_REG32(AFE_BASE + 0x00a0u + ch * 4u) = 1u;
+    }
+    S2_REG32(AFE_BASE + 0x1690u) = 0u;
+    S2_REG32(AFE_BASE + 0x1610u) = 1u;
     S2_REG32(AFE_BASE + 0x0204u) = 0x0008u;
+    S2_REG32(AFE_BASE + 0x1640u) = 0u;
+    S2_REG32(AFE_BASE + 0x1644u) = 0u;
+    S2_REG32(AFE_BASE + 0x1648u) = 0u;
+    S2_REG32(AFE_BASE + 0x1618u) = 0u;
+    for (uint32_t off = 0x1620u; off <= 0x163cu; off += 4u) S2_REG32(AFE_BASE + off) = 0x0006u;
+    S2_REG32(AFE_BASE + 0x1694u) = 0u;
+    S2_REG32(AFE_BASE + 0x1600u) = 1u;
     S2_REG32(AFE_BASE + 0x0200u) = 0x0001u;
+    S2_REG32(AFE_BASE + 0x1614u) = 1u;
     rfic_delay_us(100u);
+    S2_REG32(AFE_BASE + 0x1604u) = 1u;
+    S2_REG32(AFE_BASE + 0x1608u) = 1u;
+    S2_REG32(AFE_BASE + 0x160cu) = 1u;
+    S2_REG32(AFE_BASE + 0x1688u) = 0u;
+    S2_REG32(AFE_BASE + 0x1680u) = 1u;
+    S2_REG32(AFE_BASE + 0x1684u) = 1u;
+    S2_REG32(AFE_BASE + 0x1618u) = 0u;
+    cm7_dsb();
+    /* Leave AFE_TX2 strictly powered down at idle. */
+    S2_REG32(AFE_BASE + 0x1684u) = 0u;
+    S2_REG32(AFE_BASE + 0x1680u) = 0u;
+    S2_REG32(AFE_BASE + 0x160cu) = 0u;
+    S2_REG32(AFE_BASE + 0x1608u) = 0u;
+    S2_REG32(AFE_BASE + 0x1604u) = 0u;
+    S2_REG32(AFE_BASE + 0x1614u) = 0u;
+    S2_REG32(AFE_BASE + 0x1600u) = 0u;
+    S2_REG32(AFE_BASE + 0x1610u) = 0u;
+    cm7_dsb();
 
     for (size_t i = 0u; i < sizeof(rx_adc_pre) / sizeof(rx_adc_pre[0]); i++) {
         for (uint32_t ch = 0u; ch < 4u; ch++) {
@@ -227,7 +261,9 @@ static int rfic_spi_write(const struct rfic_spi_port *spi, uint8_t reg, uint8_t 
 {
     S2_REG32(spi->addr + 0x10u) = SPI_CFG_WRITE;
     S2_REG32(spi->addr + 0x14u) = ((uint32_t)reg << 8) | value;
-    if (!rfic_spi_wait(spi, SPI_WRITE_DONE)) return 0;
+    int ok = rfic_spi_wait(spi, SPI_WRITE_DONE);
+    S2_REG32(spi->addr + 0x1cu) = spi->control;
+    if (!ok) return 0;
     S2_REG32(spi->addr + 0x50u) = SPI_WRITE_DONE;
     return 1;
 }
@@ -236,7 +272,9 @@ static int rfic_spi_read(const struct rfic_spi_port *spi, uint8_t reg, uint8_t *
 {
     S2_REG32(spi->addr + 0x10u) = SPI_CFG_READ;
     S2_REG32(spi->addr + 0x14u) = 0x8000u | ((uint32_t)reg << 8);
-    if (!rfic_spi_wait(spi, SPI_READ_DONE)) {
+    int ok = rfic_spi_wait(spi, SPI_READ_DONE);
+    S2_REG32(spi->addr + 0x1cu) = spi->control;
+    if (!ok) {
         S2_REG32(spi->addr + 0x10u) = SPI_CFG_WRITE;
         return 0;
     }

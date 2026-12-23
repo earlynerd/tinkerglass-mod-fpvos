@@ -654,8 +654,11 @@ static void rxgain_keep(void) {
     const uint32_t mid = (g_block_lin + FPVOS_SCHED_TICKS_SF * 3u / 2u + 12288u) % FPVOS_SCHED_WRAP;
     const uint32_t ours = g_rr_fast && SCHED->enable == FPVOS_SCHED_MAGIC &&
                           !fpvos_sched_clear(mid, SCHED->next_tx, SCHED->period_q8, SCHED->burst_ticks, RXGAIN_OURS);
+    const int lite = l1c_lite_on();
     for (uint32_t a = 0u; g_rxg_fix == RXGAIN_AUTO && g_rxg_on && a < 2u; a++) {
-        if (fpvos_rx_gain_ms(&g_rxg[a], ours ? 0u : REG32(RXDFE_POWER(a)))) g_rxg_due = 1u;
+        uint32_t pwr = ours ? 0u : REG32(RXDFE_POWER(a));
+        if (lite && pwr) pwr = fpvos_l1c_rx_power_norm(pwr);
+        if (fpvos_rx_gain_ms(&g_rxg[a], pwr)) g_rxg_due = 1u;
     }
     if (g_rxg_on && ++g_rxg_n % RXGAIN_EVERY == 0u) g_rxg_due = 1u;
     if (!g_rxg_due || g_rxg_err >= 16u) return;

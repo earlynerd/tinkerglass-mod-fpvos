@@ -74,7 +74,7 @@ static void agc_on_1khz_tick(void)
     for (unsigned a = 0u; a < 4u; a++) {
         steps[a] = g_gain_idx[a];
         if (!(mask & (1u << a))) continue;
-        uint32_t pwr = S2_REG32(RXDFE_POWER_REG(a));
+        uint32_t pwr = fpvos_l1c_rx_power_norm(S2_REG32(RXDFE_POWER_REG(a)));
         if (pwr > FPVOS_GAIN_CLIP) {
             uint32_t nxt = (uint32_t)steps[a] + 4u; /* fast -8 dB clip recovery */
             if (nxt > FPVOS_L1C_AGC_MAX_STEP) nxt = FPVOS_L1C_AGC_MAX_STEP;

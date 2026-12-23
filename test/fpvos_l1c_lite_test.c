@@ -216,6 +216,20 @@ static void test_txdfe_flush_rfc_and_safety(void) {
 
     /* Truncating TX-off tail must fail L1C's own safety check */
     CHECK(fpvos_l1c_tx_safety_check(prog.spi_words, 6u, prog.desc_count, b_ticks) == 0);
+
+    /* Standalone RXDFE_POWER normalization (12 dB / 16x alignment + saturation) */
+    CHECK(fpvos_l1c_rx_power_norm(0u) == 0u);
+    CHECK(fpvos_l1c_rx_power_norm(0xc892u) == (0xc892u << 4));
+    CHECK(fpvos_l1c_rx_power_norm(0x01000000u) == 0x0ffffff0u);
+
+    /* TXDFE2 64-tap raised-cosine ramp LUT: monotonic 0x7ff -> 0x000, symmetric */
+    CHECK(fpvos_l1c_tx_ramp_tap(0u) == 0x7ffu);
+    CHECK(fpvos_l1c_tx_ramp_tap(63u) == 0u);
+    CHECK(fpvos_l1c_tx_ramp_tap(64u) == 0u);
+    for (uint32_t i = 0u; i < 63u; i++) {
+        CHECK(fpvos_l1c_tx_ramp_tap(i) >= fpvos_l1c_tx_ramp_tap(i + 1u));
+        CHECK(fpvos_l1c_tx_ramp_tap(i) + fpvos_l1c_tx_ramp_tap(63u - i) == 0x7ffu);
+    }
 }
 
 int main(void) {

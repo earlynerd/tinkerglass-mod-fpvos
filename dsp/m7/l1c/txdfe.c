@@ -14,7 +14,9 @@
 #include "s2_cm7.h"
 #include "../../../include/fpvos_l1c_lite.h"
 
+#define TXDFETOP_MMIO       0x52080000u
 #define TXDFE2_MMIO         0x52087000u
+#define TXDFE2_RAMP_LUT     (TXDFE2_MMIO + 0x2f00u) /* 0x52089f00: 64-tap raised-cosine TX ramp RAM */
 #define TXDFE2_DOORBELL     (TXDFE2_MMIO + 0x64u)
 #define AFE_TX2_MMIO        0x48059600u
 #define MDM_SEQ0_SPI        0x5200d800u
@@ -90,12 +92,12 @@ static void afe_tx2_power(uint32_t on)
     }
 }
 
-/* Cold-boot TXDFE2 (0x52087000) CFG/STS descriptor rings in L1C DTCM.
+/* Cold-boot TXDFE2 (0x52087000) CFG/STS descriptor rings, ramp LUT, and AFE_TX2 clock gate.
  * Returns TXDFE2 ID register readback (0x52087000). */
 static uint32_t txdfe2_init(void)
 {
-    /* Enable AFE_TX2 (lane 2, 0x48059600) channel clock gate & cold-boot DAC bias trims while OFF. */
-    S2_REG32(AFE_BASE + 0x0098u) = 1u;
+    /* Enable AFE_TX2 (lane 2, 0x48059600) TX DAC clock gate (+0x00a8) & cold-boot bias trims. */
+    S2_REG32(AFE_BASE + 0x00a8u) = 1u;
     S2_REG32(AFE_TX2_MMIO + 0x90u) = 0u;
     S2_REG32(AFE_TX2_MMIO + 0x40u) = 0u;
     S2_REG32(AFE_TX2_MMIO + 0x44u) = 0u;
@@ -106,6 +108,18 @@ static uint32_t txdfe2_init(void)
     S2_REG32(AFE_TX2_MMIO + 0x88u) = 0u;
     cm7_dsb();
     afe_tx2_power(0u);
+
+    /* Pulse TXDFE2 lane reset (bit 0 = common, bit 3 = lane 2) and clear TXDFETOP latches. */
+    S2_REG32(MDM_RST_BASE + 0x00d8u) = (1u << 3) | 1u;
+    cm7_dsb();
+    S2_REG32(MDM_RST_BASE + 0x00dcu) = (1u << 3) | 1u;
+    cm7_dsb();
+    S2_REG32(TXDFETOP_MMIO + 0x14u) = 0x0fffffffu;
+    S2_REG32(TXDFETOP_MMIO + 0x28u) = 0x0fffffffu;
+    S2_REG32(TXDFETOP_MMIO + 0x3cu) = 0x0fffffffu;
+    S2_REG32(TXDFETOP_MMIO + 0x10u) = 0x0fffffffu;
+    S2_REG32(TXDFETOP_MMIO + 0x24u) = 0x0fffffffu;
+    S2_REG32(TXDFETOP_MMIO + 0x38u) = 0x0fffffffu;
 
     for (uint32_t s = 0u; s < TXDFE_RING_SLOTS; s++) {
         for (uint32_t i = 0u; i < TXDFE_DESC_WORDS; i++) g_txdfe_cfg_ring[s][i] = 0u;
@@ -125,6 +139,11 @@ static uint32_t txdfe2_init(void)
     S2_REG32(TXDFE2_MMIO + 0x6cu) = 0u;
     S2_REG32(TXDFE2_MMIO + 0x78u) = 0x80080080u;
     S2_REG32(TXDFE2_MMIO + 0x50u) = 1u;
+
+    /* Populate TXDFE2 64-tap raised-cosine ramp RAM (zeroed on cold boot -> would mute ramp). */
+    for (uint32_t i = 0u; i < 64u; i++) {
+        S2_REG32(TXDFE2_RAMP_LUT + i * 4u) = fpvos_l1c_tx_ramp_tap(i);
+    }
     cm7_dsb();
     cm7_isb();
 

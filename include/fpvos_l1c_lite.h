@@ -410,6 +410,26 @@ static inline uint32_t fpvos_l1c_sched_pipe_lead(uint32_t lat_total) {
     return lat_total;
 }
 
+/* Standalone L1C's RXDFE descriptor reads RXDFE_POWER 12 dB (16x) below stock 0x0404's
+ * 12-bit I^2+Q^2 scale (full scale 8.4M). Shift left by 4 with saturation for fpvos_rx_gain. */
+static inline uint32_t fpvos_l1c_rx_power_norm(uint32_t raw_pwr) {
+    return (raw_pwr >= 0x00ffffffu) ? 0x0ffffff0u : (raw_pwr << 4);
+}
+
+/* 64-tap raised-cosine TX burst ramp taper (11-bit unsigned, 0x7ff down to 0x000) for
+ * TXDFE2's hardware ramp RAM (0x52089f00): round(2047 * 0.5 * (1 + cos(pi * i / 63))). */
+static inline uint32_t fpvos_l1c_tx_ramp_tap(uint32_t i) {
+    static const uint16_t k_half[32] = {
+        2047u, 2046u, 2042u, 2036u, 2027u, 2015u, 2001u, 1985u,
+        1966u, 1945u, 1921u, 1895u, 1867u, 1837u, 1805u, 1770u,
+        1734u, 1696u, 1656u, 1615u, 1572u, 1528u, 1482u, 1435u,
+        1387u, 1339u, 1289u, 1239u, 1189u, 1138u, 1087u, 1036u,
+    };
+    if (i >= 64u) return 0u;
+    if (i < 32u) return (uint32_t)k_half[i];
+    return 2047u - (uint32_t)k_half[63u - i];
+}
+
 /* Defense-in-depth TX safety gate enforced inside standalone L1C before ANY live TX fire:
  *   - SPI count 2..64, desc count 5..32
  *   - burst_ticks in 1..245,760 (<= 2.000 ms hard cap)
