@@ -603,11 +603,26 @@ static void rxgain_apply(void) {
     const uint32_t t = lite ? 0u : REG32((uint32_t)TG_S2DSP_L1C_RX_GAIN_TABLE_PTR);
     volatile struct fpvos_l1c_mbox *mb = (volatile struct fpvos_l1c_mbox *)(uintptr_t)TG_S2DSP_L1C_DTCM_GLOBAL;
     if (lite) {
-        for (uint32_t a = 0u; !g_rxg_on && a < 2u; a++) {
-            uint32_t idx = mb->gain_idx[a];
-            if (idx > FPVOS_GAIN_MAX_DOWN) idx = FPVOS_GAIN_MAX_DOWN;
-            g_rxg_base[a] = 0u;
-            g_rxg[a].down = idx;
+        for (uint32_t a = 0u; a < 2u; a++) {
+            if (!g_rxg_on) {
+                uint32_t idx = mb->gain_idx[a];
+                if (idx >= RXGAIN_STEPS) idx = RXGAIN_STEPS - 1u;
+                g_rxg_base[a] = (idx > 16u) ? (idx - 16u) : 0u;
+                g_rxg[a].down = idx - g_rxg_base[a];
+            } else if (g_rxg_fix == RXGAIN_AUTO) {
+                uint32_t k = g_rxg_base[a] + g_rxg[a].down;
+                if (g_rxg[a].down >= FPVOS_GAIN_MAX_DOWN && k < RXGAIN_STEPS - 1u) {
+                    uint32_t shift = (RXGAIN_STEPS - 1u) - k;
+                    if (shift > 8u) shift = 8u;
+                    g_rxg_base[a] += shift;
+                    g_rxg[a].down -= shift;
+                } else if (g_rxg[a].down == 0u && g_rxg_base[a] > 0u) {
+                    uint32_t shift = g_rxg_base[a];
+                    if (shift > 8u) shift = 8u;
+                    g_rxg_base[a] -= shift;
+                    g_rxg[a].down += shift;
+                }
+            }
         }
     } else {
         if (t < 0x73002b54u || t > 0x73003000u || (t & 3u)) { g_rxg_err++; return; }
@@ -622,8 +637,7 @@ static void rxgain_apply(void) {
     uint32_t bad = 0u, packed = 0u;
     if (lite) {
         for (uint32_t a = 0u; a < 2u; a++) {
-            uint32_t d = g_rxg_fix == RXGAIN_AUTO ? g_rxg[a].down : (g_rxg_fix & 63u);
-            uint32_t k = g_rxg_base[a] + d;
+            uint32_t k = (g_rxg_fix == RXGAIN_AUTO) ? (g_rxg_base[a] + g_rxg[a].down) : (g_rxg_fix & 63u);
             if (k >= RXGAIN_STEPS) k = RXGAIN_STEPS - 1u;
             packed |= (k << (a << 3));
         }
@@ -638,7 +652,8 @@ static void rxgain_apply(void) {
         const uint32_t byte = lite ? mb->gain_byte[a] : (REG32(t + 4u * k) & 0xffu);
         if (lite) k = mb->gain_idx[a];
         else if (!bad) bad = rfspi0_write((a ? 0x2d00u : 0x2500u) | byte);
-        g_rxg_tlm[a] = 0x80000000u | down << 24 | (g_rxg_err & 0xffu) << 16 | k << 8 | byte;
+        const uint32_t tlm_down = lite ? k : down;
+        g_rxg_tlm[a] = 0x80000000u | (tlm_down & 0x7fu) << 24 | (g_rxg_err & 0xffu) << 16 | k << 8 | byte;
         if (!bad && g_rxg[a].wait) g_comb_new = 4u; /* blocks from before are still in the ring */
         if (!bad) fpvos_rx_gain_written(&g_rxg[a]);
     }
