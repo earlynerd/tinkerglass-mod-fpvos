@@ -901,8 +901,34 @@ int s2_bridge_tune_5g(uint32_t freq_mhz, uint32_t bw_code, s2_rx_stats *out, int
                 freq_mhz, nf, st, got, w[0], w[1], w[6], w[2], w[10], w[11]);
         s2_l1c_stat ls;
         if (s2_bridge_l1c_stat(&ls, 1000) == 0) {
-            fprintf(stderr, "s2_loader: tune_5g diag l1c(magic=0x%08x ipc=%u c44b=%u rfc=%u msg=0x%x)\n",
-                    ls.magic, ls.ipc_calls, ls.c44b_calls, ls.rfc_calls, ls.last_msg_id);
+            fprintf(stderr, "s2_loader: tune_5g diag l1c(magic=0x%08x ipc=%u c44b=%u rfc=%u rxdfe=%u msg=0x%x)\n",
+                    ls.magic, ls.ipc_calls, ls.c44b_calls, ls.rfc_calls, ls.rxdfe_calls, ls.last_msg_id);
+        }
+        uint32_t ipc_tbl[2 + 25 * 5];
+        if (s2_bridge_read_shm((uint32_t)TG_S2DSP_IPC_TABLE_BASE, ipc_tbl, sizeof ipc_tbl, 1000) == 0 &&
+            ipc_tbl[0] == 0xdeadbeefu) {
+            static const uint32_t k_chs[5] = { 10u, 11u, 12u, 19u, 20u };
+            fprintf(stderr, "s2_loader: tune_5g diag ipc:");
+            for (size_t i = 0; i < 5u; i++) {
+                uint32_t ch = k_chs[i];
+                uint32_t r0 = ipc_tbl[2u + ch * 5u];
+                uint32_t dp = ipc_tbl[2u + ch * 5u + 4u];
+                uint32_t src = r0 & 0xffu, dst = (r0 >> 8) & 0xffu;
+                uint32_t ga = dp;
+                if ((dp & 0xff000000u) == 0x20000000u) {
+                    uint32_t own = (dst != 0u) ? dst : src;
+                    if (own == 0x20u) ga = 0x70200000u | (dp & 0x00ffffffu);
+                    else if (own == 0x40u) ga = 0x71200000u | (dp & 0x00ffffffu);
+                }
+                uint32_t dw[11] = { 0 };
+                if (ga >= 0x61000000u && s2_bridge_read_shm(ga, dw, sizeof dw, 500) == 0) {
+                    fprintf(stderr, " ch%u(ptr=0x%08x tx=%u rx=%u p=%u c=%u)",
+                            ch, dp, dw[6], dw[7], dw[8], dw[9]);
+                } else {
+                    fprintf(stderr, " ch%u(ptr=0x%08x)", ch, dp);
+                }
+            }
+            fprintf(stderr, "\n");
         }
         return -1;
     }

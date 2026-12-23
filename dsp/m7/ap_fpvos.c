@@ -54,6 +54,40 @@
 #define PMU_DSP_CLK_SEL     (PMU_BASE + 0x0fcu)
 #define PMU_DSP_CLK_DIV     (PMU_BASE + 0x114u)
 
+/* Sparrow2 inter-core IPC table (ipc.bin @ 0x61000000) & hardware mailbox (0x48112000) */
+#define IPC_TABLE_BASE      ((uint32_t)TG_S2DSP_IPC_TABLE_BASE)
+#define IPC_POOL_BASE       ((uint32_t)TG_S2DSP_IPC_POOL_BASE)
+#define IPC_POOL_LIMIT      (IPC_POOL_BASE + 0x30000u)
+#define IPC_TABLE_MAGIC     0xdeadbeefu
+#define IPC_DESC_MAGIC      0xdeadu
+#define IPC_CORE_AP         0x00u
+#define IPC_CORE_CP         0x20u
+#define IPC_CORE_L1C        0x40u
+#define IPC_CORE_DSP        0x60u
+#define MBOX_HW_BASE        ((uint32_t)TG_S2DSP_MBOX_BASE)
+
+struct __attribute__((packed)) s2_ipc_desc {
+    uint16_t magic;
+    uint8_t  src_core;
+    uint8_t  dst_core;
+    uint8_t  channel_id;
+    uint8_t  mode;
+    uint8_t  channel_type;
+    uint8_t  pad;
+    uint32_t ring_size;
+    uint32_t item_size;
+    uint8_t  src_slot;
+    uint8_t  src_notify;
+    uint8_t  dst_slot;
+    uint8_t  dst_notify;
+    uint32_t owner_core;
+    volatile uint32_t tx_open;
+    volatile uint32_t rx_open;
+    volatile uint32_t prod;
+    volatile uint32_t cons;
+    uint32_t buf_local;
+};
+
 /* L1C / RXDFE / IQ-dump registers (Goggles 3 zv902 fw 01.00.1600) */
 #define L1C_DUMP_BASE_PTR   0x71202780u
 #define L1C_RXDFE_DUMP_CTL  0x71203634u
@@ -163,7 +197,126 @@ struct __attribute__((packed)) fpvs_rsp {
 static struct s2_dwc3_dev g_usb;
 static uint32_t g_cyc_per_ms;
 static uint32_t g_ms_last_cyc, g_ms_rem_cyc, g_ms_now;
+static uint32_t g_ipc_bump;
 static uint8_t  g_scratch[MAX_SHM_XFER];
+
+static uint32_t ap_now_ms(void);
+
+static uint32_t ap_ipc_alloc(uint32_t bytes) {
+    if (g_ipc_bump == 0u) g_ipc_bump = IPC_POOL_BASE;
+    uint32_t aligned = (bytes + 15u) & ~15u;
+    if (aligned == 0u) aligned = 16u;
+    if (g_ipc_bump + aligned > IPC_POOL_LIMIT) return 0u;
+    uint32_t addr = g_ipc_bump;
+    g_ipc_bump += aligned;
+    volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)addr;
+    for (uint32_t i = 0u; i < (aligned >> 2); i++) p[i] = 0u;
+    return addr;
+}
+
+static uint32_t ap_ipc_ptr_to_global(uint32_t peer_core, uint32_t ptr) {
+    if (ptr == 0u) return 0u;
+    if ((ptr & 0xff000000u) == 0x20000000u) {
+        uint32_t off = ptr & 0x00ffffffu;
+        if (peer_core == IPC_CORE_CP && off < 0x70000u) return 0x70200000u + off;
+        if (peer_core == IPC_CORE_L1C && off < 0x90000u) return 0x71200000u + off;
+        return 0u;
+    }
+    if ((ptr >= 0x61000000u && ptr < 0x611f0000u) ||
+        (ptr >= 0x70200000u && ptr < 0x70270000u) ||
+        (ptr >= 0x71200000u && ptr < 0x71290000u) ||
+        (ptr >= 0x73000000u && ptr < 0x733ff000u)) {
+        return ptr;
+    }
+    return 0u;
+}
+
+/* Complete AP-side Sparrow2 ipc.bin (0x61000000) channel handshakes and drain peer->AP rings
+ * so stock cp.img and l1c.img unblock cleanly at boot without stock ap.img. */
+static void ap_ipc_stub_poll(void) {
+    if (REG32(IPC_TABLE_BASE) != IPC_TABLE_MAGIC) return;
+    uint32_t n_rows = (REG32(IPC_TABLE_BASE + 4u) >> 8) & 0xffu;
+    if (n_rows == 0u || n_rows > 25u) n_rows = 25u;
+    uint32_t now_ms = ap_now_ms();
+
+    for (uint32_t ch = 0u; ch < n_rows; ch++) {
+        uint32_t row = IPC_TABLE_BASE + 8u + ch * 20u;
+        uint32_t w0 = REG32(row + 0u);
+        uint32_t src = w0 & 0xffu;
+        uint32_t dst = (w0 >> 8) & 0xffu;
+        if (src != IPC_CORE_AP && dst != IPC_CORE_AP) continue;
+
+        uint32_t cid   = (w0 >> 16) & 0xffu;
+        uint32_t ctype = (w0 >> 24) & 0xffu;
+        uint32_t peer  = (src == IPC_CORE_AP) ? dst : src;
+        uint32_t dptr  = REG32(row + 16u);
+
+        if (dptr == 0u) {
+            /* Publish AP-owned descriptors immediately for dst==AP, and after 50 ms for
+             * Type 1 src==AP channels if CP has not allocated them. */
+            if (dst == IPC_CORE_AP || (src == IPC_CORE_AP && ctype == 1u && now_ms >= 50u)) {
+                uint32_t w1 = REG32(row + 4u);
+                uint32_t w2 = REG32(row + 8u);
+                uint32_t rsz = (ctype == 4u) ? 0u : (w1 * w2);
+                if (rsz > 8192u) rsz = 8192u;
+                uint32_t da = ap_ipc_alloc(64u);
+                uint32_t ba = rsz ? ap_ipc_alloc(rsz) : 0u;
+                if (da != 0u && (rsz == 0u || ba != 0u)) {
+                    volatile struct s2_ipc_desc *d = (volatile struct s2_ipc_desc *)(uintptr_t)da;
+                    d->magic        = IPC_DESC_MAGIC;
+                    d->src_core     = (uint8_t)src;
+                    d->dst_core     = (uint8_t)dst;
+                    d->channel_id   = (uint8_t)cid;
+                    d->mode         = (ctype == 2u || ctype == 3u) ? 1u : 0u;
+                    d->channel_type = (uint8_t)ctype;
+                    d->pad          = 0u;
+                    d->ring_size    = rsz;
+                    d->item_size    = w2;
+                    d->src_slot     = 0u;
+                    d->src_notify   = 0u;
+                    d->dst_slot     = 0u;
+                    d->dst_notify   = 0u;
+                    d->owner_core   = IPC_CORE_AP;
+                    d->tx_open      = (src == IPC_CORE_AP) ? 1u : 0u;
+                    d->rx_open      = (dst == IPC_CORE_AP) ? 1u : 0u;
+                    d->prod         = 0u;
+                    d->cons         = 0u;
+                    d->buf_local    = ba;
+                    cm7_dsb();
+                    REG32(row + 16u) = da;
+                    cm7_dsb();
+                }
+            }
+            continue;
+        }
+
+        uint32_t gaddr = ap_ipc_ptr_to_global(peer, dptr);
+        if (gaddr == 0u) continue;
+        volatile struct s2_ipc_desc *d = (volatile struct s2_ipc_desc *)(uintptr_t)gaddr;
+        if (d->magic != IPC_DESC_MAGIC) continue;
+        if (src == IPC_CORE_AP) {
+            if (d->tx_open == 0u) d->tx_open = 1u;
+            d->src_notify = 0u;
+        }
+        if (dst == IPC_CORE_AP) {
+            if (d->rx_open == 0u) d->rx_open = 1u;
+            d->dst_notify = 0u;
+            if (d->cons != d->prod) d->cons = d->prod;
+        }
+        cm7_dsb();
+    }
+
+    /* Ack any incoming hardware mailbox doorbells targeting AP slots 0..3 */
+    for (uint32_t s = 0u; s < 4u; s++) {
+        uint32_t st = REG32(MBOX_HW_BASE + 0x800u + (s << 3));
+        if (st == 0u) continue;
+        for (uint32_t p = 4u; p < 16u; p++) {
+            if (st & (1u << p)) REG32(MBOX_HW_BASE + (p << 6) + 0x20u) = 0u;
+        }
+        if (st & (1u << s)) REG32(MBOX_HW_BASE + (s << 6) + 0x20u) = 2u;
+        cm7_dsb();
+    }
+}
 
 static uint32_t bb_since(uint32_t t0) {
     return fpvos_sched_sub(fpvos_sched_lin(REG32(BB_TIMER_0)), t0);
@@ -203,6 +356,7 @@ static uint32_t ap_now_ms(void) {
 static void ap_delay_ms(uint32_t ms) {
     uint32_t fallback = g_cyc_per_ms + (g_cyc_per_ms >> 2);
     for (uint32_t i = 0u; i < ms; i++) {
+        ap_ipc_stub_poll();
         uint32_t bb0 = fpvos_sched_lin(REG32(BB_TIMER_0));
         uint32_t c0  = cm7_cycles();
         while (bb_since(bb0) < 122880u && (uint32_t)(cm7_cycles() - c0) < fallback) {
@@ -1404,6 +1558,8 @@ static void handle_fpvs_cmd(const struct fpvs_req *req) {
     case CMD_READ_SHM: {
         uint32_t addr = req->a0 & ~3u;
         uint32_t len  = req->a1 & ~3u;
+        int dmem_ok = (g_dsp_state == DSP_RUNS || g_dsp_state == DSP_FAILED ||
+                       REG32(L1C_CTRL_BASE + 0x18u) != 0u);
         int in_shm  = (addr >= SHM_MIN && addr <= SHM_MAX - len);
         int in_itcm = (addr >= L1C_ITCM_RO_MIN && addr <= L1C_ITCM_RO_MAX - len);
         int in_l1c  = (addr >= L1C_DTCM_RO_MIN && addr <= L1C_DTCM_RO_MAX - len);
@@ -1412,10 +1568,11 @@ static void handle_fpvs_cmd(const struct fpvs_req *req) {
         int in_afe  = (addr >= 0x48058000u && addr <= 0x4805a000u - len);
         int in_pmu  = (addr >= PMU_BASE && addr <= PMU_BASE + 0x200u - len);
         int in_asrt = (addr >= 0x61000000u && addr <= 0x61002000u - len);
-        int in_dmem = (addr >= (uint32_t)TG_S2DSP_DSP_DMEM_AXI &&
-                       addr <= (uint32_t)TG_S2DSP_DSP_DMEM_AXI + 0x80000u - len);
+        int in_pool = (addr >= IPC_POOL_BASE && addr <= IPC_POOL_LIMIT - len);
+        int in_dmem = dmem_ok && (addr >= (uint32_t)TG_S2DSP_DSP_DMEM_AXI &&
+                                  addr <= (uint32_t)TG_S2DSP_DSP_DMEM_AXI + 0x80000u - len);
         if (len == 0u || len > MAX_SHM_XFER ||
-            (!in_shm && !in_itcm && !in_l1c && !in_cp && !in_rf && !in_afe && !in_pmu && !in_asrt && !in_dmem)) {
+            (!in_shm && !in_itcm && !in_l1c && !in_cp && !in_rf && !in_afe && !in_pmu && !in_asrt && !in_pool && !in_dmem)) {
             send_rsp(CMD_READ_SHM, 0xe0000001u, NULL, 0u);
             break;
         }
@@ -1615,10 +1772,17 @@ static void handle_fpvs_cmd(const struct fpvs_req *req) {
             g_dsp_boot = req->a1;
             g_dsp_state = DSP_ARMED;
         }
+        int dmem_ok = (g_dsp_state == DSP_RUNS || g_dsp_state == DSP_FAILED ||
+                       REG32(L1C_CTRL_BASE + 0x18u) != 0u);
         uint32_t w[16] = {
             g_dsp_state | (g_dsp_tries << 8), g_dsp_boot_ticks, g_dsp_jobs, g_dsp_late, g_dsp_bad,
-            g_dsp_ticks, g_dsp_max, g_dsp_c44b, g_dsp_at_bb, DSP_DMEM(DSP_MB), DSP_DMEM(DSP_MB + 4u),
-            DSP_DMEM(DSP_MB + 0x1cu), DSP_CTL(4u), DSP_CTL(8u), REG32(L1C_CTRL_BASE + 0x18u),
+            g_dsp_ticks, g_dsp_max, g_dsp_c44b, g_dsp_at_bb,
+            dmem_ok ? DSP_DMEM(DSP_MB) : 0u,
+            dmem_ok ? DSP_DMEM(DSP_MB + 4u) : 0u,
+            dmem_ok ? DSP_DMEM(DSP_MB + 0x1cu) : 0u,
+            dmem_ok ? DSP_CTL(4u) : 0u,
+            dmem_ok ? DSP_CTL(8u) : 0u,
+            REG32(L1C_CTRL_BASE + 0x18u),
             REG32(BB_TIMER_0)
         };
         send_rsp(CMD_DSP_CTL, 0u, w, (uint32_t)sizeof(w));
@@ -1856,11 +2020,13 @@ int main(void) {
     ap_calibrate_clock();
     g_ms_last_cyc = cm7_cycles();
 
+    ap_ipc_stub_poll();
     (void)s2_dwc3_init(&g_usb, S2_DWC3_DMA_POOL_BASE);
 
     for (;;) {
         (void)s2_dwc3_poll(&g_usb);
         (void)ap_now_ms();
+        ap_ipc_stub_poll();
 
         if (g_usb.configured) {
             if (!g_usb.ep1_out_busy && !g_usb.ep1_out_done) {
