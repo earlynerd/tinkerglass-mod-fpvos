@@ -28,8 +28,11 @@
 #endif
 #ifdef __ANDROID__
 #include <sys/system_properties.h>
+#include "fpvos_l1c_lite.h"
 #include "tg_contract.h"
 #include "tg_fpvos_contract.h"
+_Static_assert((uint32_t)TG_S2DSP_L1C_LITE_MAGIC == FPVOS_L1C_MAGIC, "l1c_lite_magic mismatch");
+_Static_assert((uint32_t)TG_S2DSP_L1C_DTCM_GLOBAL == FPVOS_L1C_MBOX_GLOBAL, "l1c_dtcm_global mismatch");
 #endif
 
 static uint32_t rd_le32(const uint8_t *p) {
@@ -105,6 +108,16 @@ static const struct { const char *part, *file; } k_stage[] = {
     { "modem-sparrow-l1c",     SET_DIR "l1c.img" },
     { "modem-sparrow-cp",      SET_DIR "cp.img" },
     { "modem-sparrow-ap",      SET_DIR "ap.img" },
+};
+
+/* Minimal cold-boot staging for standalone fpvos_l1c_standalone.bin (zero stock l1c/cp/dsp). */
+static const struct { const char *part, *file; } k_stage_l1c_lite[] = {
+    { "modem-pub_key",         FW_DIR  "bootarea.img" },
+    { "modem-sparrow-scp",     SET_DIR "scp.img" },
+    { "modem-sparrow-info",    SET_DIR "share_info.bin" },
+    { "modem-sparrow-amt",     CALI_DIR "amt.bin" },
+    { "modem-sparrow-rfnvram", CALI_DIR "rf_nvram.bin" },
+    { "modem-sparrow-ipc",     SET_DIR "ipc.bin" },
 };
 
 /* Calibrated 5725-5875 MHz RFIC band entry widened to 5470-5970 MHz (fpvOS CH 15..28). */
@@ -304,6 +317,24 @@ static int lk_read_word(int fd, uint32_t addr, uint32_t *val) {
     return 0;
 }
 
+static int lk_read_3words(int fd, uint32_t addr, uint32_t *w0, uint32_t *w1, uint32_t *w2) {
+    char out[1024], tag[16];
+    if (lk_cmd(fd, out, sizeof out, "dw 0x%x 12", addr) < 0) return -1;
+    snprintf(tag, sizeof tag, "0x%08x:", addr);
+    for (char *q = out; *q; q++) if (*q >= 'A' && *q <= 'F') *q = (char)(*q + 32);
+    char *p = strstr(out, tag);
+    if (!p) return -1;
+    char *cur = p + strlen(tag), *end = NULL;
+    *w0 = (uint32_t)strtoul(cur, &end, 16);
+    if (!end || end == cur) return -1;
+    cur = end;
+    *w1 = (uint32_t)strtoul(cur, &end, 16);
+    if (!end || end == cur) return -1;
+    cur = end;
+    *w2 = (uint32_t)strtoul(cur, &end, 16);
+    if (!end || end == cur) return -1;
+    return 0;
+}
 static int lk_write_word(int fd, uint32_t addr, uint32_t val) {
     char out[512];
     return lk_cmd(fd, out, sizeof out, "mw 0x%x 0x%08x", addr, val);
@@ -392,9 +423,127 @@ int s2_radio_load_volatile(const s2_load_plan *plan, const volatile int *stop) {
     if (r < 0) { s2_fail("no LK console prompt"); goto done; }
     r = -1;
 
-    /* Hold boot after stock ap.img only when flashing stock ap.img (standalone mode skips ap.img). */
+    /* Hold boot after stock ap.img only when flashing stock ap.img (standalone AP skips ap.img). */
     if (!plan->ap_standalone) {
         if (lk_cmd(tty, out, sizeof out, "mb 0x%x 0x57", S2_LK_AFTER_AP) < 0) goto done;
+    }
+
+    /* Standalone L1C path (FPVOS_L1C_LITE=1 / --l1c-lite): zero stock l1c/cp/dsp (and zero stock ap when ap_standalone). */
+    if (plan->l1c_standalone && plan->l1c_standalone_len > 0u) {
+        if (plan->l1c_standalone_len > 65536u) {
+            s2_fail("standalone L1C image exceeds 64 KiB budget");
+            goto done;
+        }
+        for (size_t i = 0; i < sizeof k_stage_l1c_lite / sizeof *k_stage_l1c_lite; i++) {
+            if ((stop && *stop) || fb_file(fd, k_stage_l1c_lite[i].part, k_stage_l1c_lite[i].file) < 0) goto done;
+        }
+        /* Zero shared L1C control/RFC/TXDFE/sched SHARERAM blocks (0x733f8100..0x733f86ff). */
+        uint8_t zeros[1536];
+        memset(zeros, 0, sizeof zeros);
+        uint32_t l1c_ctrl = (uint32_t)TG_S2DSP_L1C_CTRL_BASE;
+        uint32_t l1c_itcm = (uint32_t)TG_S2DSP_L1C_ITCM_GLOBAL;
+        uint32_t l1c_dtcm = (uint32_t)TG_S2DSP_L1C_DTCM_GLOBAL;
+        size_t slen = (plan->l1c_standalone_len + 0xfffu) & ~(size_t)0xfffu;
+        uint32_t vec0 = rd_le32(plan->l1c_standalone), vec1 = rd_le32(plan->l1c_standalone + 4u);
+        uint32_t rb0 = 0u, rb1 = 0u;
+        if (fb_send(fd, NULL, zeros, sizeof zeros) < 0 ||
+            lk_cmd(tty, out, sizeof out, "mc 0x%x 0x%x 0x%x", S2_DOWNLOAD_BUF, l1c_ctrl, (unsigned)sizeof zeros) < 0 ||
+            fb_send(fd, NULL, plan->l1c_standalone, plan->l1c_standalone_len) < 0 ||
+            lk_cmd(tty, out, sizeof out, "mc 0x%x 0x%x 0x%x", S2_DOWNLOAD_BUF, l1c_itcm, (unsigned)slen) < 0 ||
+            lk_read_word(tty, l1c_itcm, &rb0) < 0 || rb0 != vec0 ||
+            lk_read_word(tty, l1c_itcm + 4u, &rb1) < 0 || rb1 != vec1) {
+            s2_fail("standalone L1C staging/verify failed at 0x%08x", l1c_itcm);
+            goto done;
+        }
+        /* Kick standalone L1C out of reset (exact LK tbb[7] sequence). */
+        uint32_t rv = 0u;
+        if (lk_write_word(tty, (uint32_t)TG_S2DSP_L1C_SYS_GATE1, 0u) < 0 ||
+            lk_read_word(tty, (uint32_t)TG_S2DSP_L1C_RST_STAT, &rv) < 0 ||
+            lk_write_word(tty, (uint32_t)TG_S2DSP_L1C_RST_CLR, (~rv) | (1u << 4)) < 0 ||
+            lk_read_word(tty, (uint32_t)TG_S2DSP_L1C_RST_STAT, &rv) < 0 ||
+            lk_write_word(tty, (uint32_t)TG_S2DSP_L1C_RST_SET, rv | (1u << 4)) < 0 ||
+            lk_write_word(tty, (uint32_t)TG_S2DSP_L1C_SYS_GATE0, 0u) < 0) {
+            s2_fail("standalone L1C reset kickoff failed");
+            goto done;
+        }
+        /* Confirm standalone L1C mailbox magic, version, and advancing heartbeat via single aligned dw. */
+        uint32_t magic = 0u, ver = 0u, hb0 = 0u, hb1 = 0u;
+        int alive = 0;
+        for (int i = 0; i < 20 && (!stop || !*stop); i++) {
+            usleep(50000);
+            uint32_t m = 0u, v = 0u, h = 0u;
+            if (lk_read_3words(tty, l1c_dtcm, &m, &v, &h) == 0) {
+                magic = m; ver = v; hb1 = h;
+                if (m == (uint32_t)TG_S2DSP_L1C_LITE_MAGIC && v == 1u) {
+                    if (hb0 == 0u) hb0 = h;
+                    else if (h != hb0) { alive = 1; break; }
+                }
+            }
+        }
+        if (!alive) {
+            uint32_t state = 0u, afe = 0u, txid = 0u, cfsr = 0u, hfsr = 0u;
+            char dump[1024];
+            if (lk_cmd(tty, dump, sizeof dump, "dw 0x%x 32", l1c_dtcm) == 0) {
+                fprintf(stderr, "s2_loader: standalone L1C mbox dump:\n%s\n", dump);
+            }
+            (void)lk_read_word(tty, l1c_dtcm + 0x0cu, &state);
+            (void)lk_read_word(tty, l1c_dtcm + 0x2cu, &afe);
+            (void)lk_read_word(tty, l1c_dtcm + 0x6cu, &txid);
+            (void)lk_read_word(tty, l1c_dtcm + 0x94u, &cfsr);
+            (void)lk_read_word(tty, l1c_dtcm + 0x98u, &hfsr);
+            s2_fail("standalone L1C did not publish advancing heartbeat (magic=0x%08x ver=%u hb=%u state=%u afe=%u txid=0x%08x cfsr=0x%08x hfsr=0x%08x)",
+                    magic, ver, hb1, state, afe, txid, cfsr, hfsr);
+            goto done;
+        }
+        uint32_t afe_ok = 0u;
+        (void)lk_read_word(tty, l1c_dtcm + 0x2cu, &afe_ok);
+        fprintf(stderr, "s2_loader: standalone L1C alive (%zu B -> 0x%08x, ver=%u hb=%u->%u afe=%u)\n",
+                plan->l1c_standalone_len, l1c_itcm, ver, hb0, hb1, afe_ok);
+
+        if (plan->ap_standalone) {
+            size_t alen = (plan->ap_hook_len + 0xfffu) & ~(size_t)0xfffu;
+            uint32_t ap_base = (uint32_t)TG_S2DSP_AP_STANDALONE_BASE;
+            uint32_t avec0 = rd_le32(plan->ap_hook + 0u), avec1 = rd_le32(plan->ap_hook + 4u);
+            uint32_t arb0 = 0u, arb1 = 0u;
+            if (fb_send(fd, NULL, plan->ap_hook, plan->ap_hook_len) < 0 ||
+                lk_cmd(tty, out, sizeof out, "mc 0x%x 0x%x 0x%x", S2_DOWNLOAD_BUF, ap_base, (unsigned)alen) < 0 ||
+                lk_read_word(tty, ap_base, &arb0) < 0 || arb0 != avec0 ||
+                lk_read_word(tty, ap_base + 4u, &arb1) < 0 || arb1 != avec1) {
+                s2_fail("standalone AP staging/verify failed at 0x%08x (got 0x%08x/0x%08x, want 0x%08x/0x%08x)",
+                        ap_base, arb0, arb1, avec0, avec1);
+                goto done;
+            }
+            fprintf(stderr, "s2_loader: staged standalone DWC3 AP at 0x%08x (%zu B, sp=0x%08x pc=0x%08x, standalone L1C)\n",
+                    ap_base, plan->ap_hook_len, avec0, avec1);
+        } else {
+            /* Stage stock ap.img (held at S2_LK_AFTER_AP) + our AP bridge hook and chain AP. */
+            if ((stop && *stop) || fb_file(fd, "modem-sparrow-ap", SET_DIR "ap.img") < 0) goto done;
+            uint32_t sw = 0u;
+            if (lk_read_word(tty, S2_START_SLOT, &sw) != 0 || sw != S2_START_WORD) {
+                s2_fail("AP firmware signature mismatch (0x%x=0x%08x)", S2_START_SLOT, sw);
+                goto done;
+            }
+            if (plan->ap_hook && plan->ap_hook_len > 0u) {
+                size_t alen = (plan->ap_hook_len + 0xfffu) & ~(size_t)0xfffu;
+                if (fb_send(fd, NULL, plan->ap_hook, plan->ap_hook_len) < 0 ||
+                    lk_cmd(tty, out, sizeof out, "mc 0x%x 0x%x 0x%x", S2_DOWNLOAD_BUF, S2_HOOK_AT, (unsigned)alen) < 0 ||
+                    lk_write_word(tty, S2_START_SLOT, S2_HOOK_AT | 1u) < 0) {
+                    goto done;
+                }
+                fprintf(stderr, "s2_loader: staged AP bridge hook at 0x%08x (%zu B, standalone L1C mode)\n",
+                        S2_HOOK_AT, plan->ap_hook_len);
+            }
+        }
+        if (lk_write_word(tty, 0xe000e010u, 0x00000004u) < 0 ||
+            lk_write_word(tty, 0x48040024u, 0x00736867u) < 0 ||
+            lk_write_word(tty, 0x48040028u, 0x00000001u) < 0) {
+            goto done;
+        }
+        fprintf(stderr, "s2_loader: chaining %s AP at 0x400 (standalone L1C)...\n",
+                plan->ap_standalone ? "standalone DWC3" : "stock");
+        tcflush(tty, TCIFLUSH);
+        if (write(tty, "chain 0x400\r", 12) == 12) r = 0;
+        goto done;
     }
     size_t stage_n = sizeof k_stage / sizeof *k_stage;
     if (plan->ap_standalone && stage_n > 0u) stage_n--; /* skip modem-sparrow-ap */

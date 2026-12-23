@@ -114,6 +114,11 @@
         "src": "dsp/m7/l1c_bridge.c",
         "ld": "dsp/m7/l1c_bridge.ld",
         "max": 4096
+      },
+      "fpvos_l1c_standalone.bin": {
+        "src": "dsp/m7/l1c_fpvos.c",
+        "ld": "dsp/m7/l1c_fpvos.ld",
+        "max": 65536
       }
     }
   },

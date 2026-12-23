@@ -26,6 +26,8 @@ typedef struct {
     int            ap_standalone;     /* nonzero: standalone bare-metal AP @ 0x400 (no stock ap.img) */
     const uint8_t *l1c_hook;          /* optional L1C M7 volatile hook @ 0x73069000 (NULL to skip) */
     size_t         l1c_hook_len;
+    const uint8_t *l1c_standalone;    /* optional standalone L1C firmware @ 0x71000000 (no stock l1c/cp/dsp) */
+    size_t         l1c_standalone_len;
     int            widen_5g_band;     /* nonzero: widen 5 GHz RFIC table to 5470..5970 MHz */
 } s2_load_plan;
 

@@ -139,6 +139,19 @@
     "usb_vid": 4617,
     "usb_pid": 21298,
     "usb_ep_out": 1,
-    "usb_ep_in": 129
+    "usb_ep_in": 129,
+    "l1c_itcm_global": 1895825408,
+    "l1c_dtcm_global": 1897922560,
+    "l1c_lite_magic": 1278297680,
+    "iq_ring_base": 1932460032,
+    "mdm_seq0_ctrl": 1375733760,
+    "mdm_seq0_ram": 1375784960,
+    "mdm_seq0_spi": 1375787008,
+    "l1c_sys_gate0": 1073746044,
+    "l1c_sys_gate1": 1073746048,
+    "l1c_rst_clr": 1342255416,
+    "l1c_rst_set": 1342255420,
+    "l1c_rst_stat": 1342255424,
+    "l1c_lite_rfc_latency_ticks": 40
   }
 }
