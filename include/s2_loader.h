@@ -115,6 +115,8 @@ int s2_bridge_tx_stage(const void *iq_ci16, size_t n_samples, int timeout_ms);
 #define S2_STREAM_F_HOLD     0x200u      /* with it: stop the stock search, which pauses the receiver for 8 ms at a time */
 #define S2_STREAM_F_BOTH     0x1000u     /* with RING and DDC, once our DSP image runs: antennas 0 and 1 combined; the antenna is
                                           * then the one for samples as they are */
+#define S2_STREAM_F_DCOC_OFF 0x2000u     /* bench A/B: bypass hardware RXDFE digital DCOC (d[6] bit 22) */
+#define S2_STREAM_F_IQMC_OFF 0x4000u     /* bench A/B: bypass hardware RXDFE IQMC (d[6] bits 21:20) */
 #define S2_STREAM_F_CAL      0x400u      /* bench: header words 8..15 compare the ring with the L1C's copy */
 #define S2_FIQ_SLOT_BYTES    65536u      /* 64 B hdr + 61,440 B IQ + pad + seq_tail @ 0xfffc */
 #define S2_FIQ_PAYLOAD_BYTES 61440u      /* 15,360 complex int16 = 1.000 ms @ 15.36 MS/s */
@@ -256,7 +258,7 @@ void s2_sched_tlm_from_slot(const uint8_t slot[S2_FIQ_SLOT_BYTES], s2_sched_tlm 
 #define S2_DUPLEX_OP_SAY     9u /* what the modem's replies say: fpvos_reply_loop.h */
 #define S2_DUPLEX_OP_HB      3u /* keep the L1C heartbeat watchdog fed (send >= every 50 ms) */
 #define S2_DUPLEX_OP_ANCHOR  4u /* a0 = anchor_tx, a1 = anchor_frac */
-#define S2_DUPLEX_OP_RXGAIN  6u /* a1 = S2_RXGAIN_AUTO: the bridge controls antennas 0 and 1 (fpvos_rx_gain.h); else (bench) so many 2 dB steps down */
+#define S2_DUPLEX_OP_RXGAIN  6u /* a0 = 0 or fpvos_rxgain_ctl_pack(trim0, trim1, fem_bypass); a1 = S2_RXGAIN_AUTO or fixed 2 dB steps down */
 #define S2_RXGAIN_AUTO       0xffffffffu
 #define S2_DUPLEX_OP_TURN    7u /* a1 = len: what the DSP is to do and its table (FPVOS_ORDER_*) */
 #define S2_DUPLEX_OP_BINS    8u /* a0 = block, a1 = where in it symbol 0's window lies (samples / 4096, signed); a0 = 0: samples */

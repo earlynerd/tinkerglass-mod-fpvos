@@ -18,8 +18,10 @@
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
+#include <stddef.h>
 #include <stdint.h>
 
+#include "../../include/fpvos_rxdfe.h"
 #include "../../include/fpvos_tx_sched.h"
 #if defined(__has_include)
 #if __has_include("../../gen/tg_fpvos_contract.h")
@@ -43,6 +45,9 @@
 #endif
 #ifndef TG_S2DSP_TXDFE_TAIL_TICKS
 #define TG_S2DSP_TXDFE_TAIL_TICKS   8192
+#endif
+#ifndef TG_S2DSP_L1C_IQ_CAL_SHM
+#define TG_S2DSP_L1C_IQ_CAL_SHM     0x731948f0u
 #endif
 
 typedef void (*fn_dsp_ipc_send_t)(void *msg);
@@ -128,7 +133,10 @@ struct fpvos_l1c_shm {
     volatile uint32_t dsp_ours;       /* +0x88: AP -> L1C: our DSP image runs, drop the messages to the stock one */
     volatile uint32_t dsp_dropped;    /* +0x8c: messages dropped */
     volatile uint32_t rx_rate2;       /* +0x90: AP -> L1C: FIQ_MAGIC: receive at 11.2 MS/s */
+    volatile uint32_t rxdfe_ctl;      /* +0x94: AP -> L1C: FPVOS_RXDFE_CTL_* (0 = HW DCOC + safe boot-cal IQMC on) */
+    volatile uint32_t rxdfe_desc18;   /* +0x98: last RXDFE desc+0x18 (d[6]) after DCOC/IQMC guard */
 };
+_Static_assert(offsetof(struct fpvos_l1c_shm, rxdfe_ctl) == 0x94u, "rxdfe_ctl offset");
 
 struct fpvos_rfc_cmd {
     volatile uint32_t arm_magic;                   /* +0x00: 'RFC1' arms one-shot; L1C clears to 0 */
@@ -688,8 +696,16 @@ int fpvos_l1c_rxdfe_body(uint32_t path, void *cfg, void *desc) {
                 d[0]  = (96u << 17) | (6u << 13) | 96u;
                 d[1]  = 0x100a0000u;
                 d[32] = 0x2c1b6db6u; /* 247 MHz / 16 / 11.2 MHz, times 2^29 */
+                fpvos_rxdfe_cal cal;
+                cal.valid = 0u;
+                if (path < 4u) {
+                    fpvos_rxdfe_cal_entry((const uint32_t *)(uintptr_t)TG_S2DSP_L1C_IQ_CAL_SHM,
+                                          FPVOS_RXDFE_CAL_BAND_5G8, path, &cal);
+                }
+                fpvos_rxdfe_apply_hw_cal(d, &cal, st->rxdfe_ctl);
             }
         }
+        st->rxdfe_desc18 = d[6];
         st->rxdfe_desc1c = d[0x1cu / 4u];
     }
     return STOCK_L1C_RXDFE_COMMIT(path, cfg, desc);

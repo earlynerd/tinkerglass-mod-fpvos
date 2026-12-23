@@ -525,13 +525,14 @@ static uint32_t bb_now(void);
  * window (method: tinkerglass mods/analog/hook/hook.c). Antennas 0 and 1 only: their RFIC hangs on SPI
  * port 0. The timed 5.8 GHz TX programs use port 1, but with rx_mute also port 0, around each reply: ours wait until it is
  * over. Touches RX gain registers, never TX ones. */
-#define RXGAIN_STEPS        44u
+#define RXGAIN_STEPS        FPVOS_GAIN_TABLE_STEPS
 #define RFSPI_PORT0         ((uint32_t)TG_S2DSP_RFC_SPI_BASE)
+#define RF_GPIO_BANK2       ((uint32_t)TG_S2DSP_RF_GPIO_BANK2_MMIO)
 #define RXGAIN_WORD(i)      REG32((uint32_t)TG_S2DSP_L1C_RX_GAIN_WORD + 4u * (i)) /* [24:17] = gain byte */
 #define RXGAIN_EVERY        8u /* frames (1 ms) between rewrites */
 #define RXGAIN_AUTO         0xffffffffu
 #define RXGAIN_OURS         79872u      /* 650 us: half a ms, and the switching */
-static uint32_t g_rxg_on, g_rxg_fix, g_rxg_base[2], g_rxg_n, g_rxg_err, g_rxg_tlm[2], g_rxg_due;
+static uint32_t g_rxg_on, g_rxg_fix, g_rxg_ctl, g_rxg_fem_set, g_rxg_base[2], g_rxg_n, g_rxg_err, g_rxg_tlm[2], g_rxg_due;
 static fpvos_rx_gain g_rxg[2];
 
 __attribute__((noinline, minsize))
@@ -563,13 +564,17 @@ static void rxgain_apply(void) {
     uint32_t bad = rfspi0_write(0x7c00u); /* register bank 0, as the stock lists do */
     for (uint32_t a = 0u; a < 2u; a++) {
         const uint32_t down = g_rxg_fix == RXGAIN_AUTO ? g_rxg[a].down : g_rxg_fix & 63u;
-        uint32_t k = g_rxg_base[a] + down;
-        if (k >= RXGAIN_STEPS) k = RXGAIN_STEPS - 1u;
+        const uint32_t k = fpvos_rx_gain_index(g_rxg_base[a], down, fpvos_rxgain_ctl_trim(g_rxg_ctl, a), RXGAIN_STEPS);
         const uint32_t byte = REG32(t + 4u * k) & 0xffu;
         if (!bad) bad = rfspi0_write((a ? 0x2d00u : 0x2500u) | byte);
         g_rxg_tlm[a] = 0x80000000u | down << 24 | (g_rxg_err & 0xffu) << 16 | k << 8 | byte;
         if (!bad && g_rxg[a].wait) g_comb_new = 4u; /* blocks from before are still in the ring */
         if (!bad) fpvos_rx_gain_written(&g_rxg[a]);
+    }
+    const uint32_t byp = fpvos_rxgain_ctl_fem_bypass(g_rxg_ctl);
+    if (byp || g_rxg_fem_set) {
+        REG32(RF_GPIO_BANK2) = (REG32(RF_GPIO_BANK2) & ~FPVOS_RXGAIN_FEM_BYP_MASK) | byp;
+        g_rxg_fem_set = byp;
     }
     g_rxg_err += bad;
 }
@@ -1158,6 +1163,7 @@ static uint32_t duplex_poll(void *dev, uint32_t max_pkts) {
                 g_ul_known = 1u;
             }
         } else if (h->cmd == DUPLEX_OP_RXGAIN) {
+            if (h->a0 & FPVOS_RXGAIN_CTL_VALID) g_rxg_ctl = h->a0;
             g_rxg_fix = h->a1;
             g_rxg_due = 1u;
         } else if (h->cmd == DUPLEX_OP_TURN && h->a1 == 4u * FPVOS_ORDER_WORDS && g_dsp_state == DSP_RUNS) {
@@ -1691,6 +1697,7 @@ static void fpvos_ap_task(void *arg) {
             async_pool_init();
             uint32_t last_seq = l1c[8u]; /* st->last_seq at +0x20 */
             l1c[1u] = ant_sel;
+            l1c[37u] = (req->a0 >> 13) & 3u; /* rxdfe_ctl: DCOC_OFF (bit 0), IQMC_OFF (bit 1) */
             __asm__ volatile("dsb sy" ::: "memory");
             uint32_t dump = get_live_dump_base();
             if (ring) {
