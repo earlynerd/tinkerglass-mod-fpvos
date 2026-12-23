@@ -9,7 +9,7 @@
  *   join        Link to a paired air unit: uplink replies, live video, OSD (fpvos_join.c)
  *   tx-cal      Measure the transmit timing (fpvos_cmd_txcal.c)
  *   osd-test    Made-up OSD in DJI's overlay, without the radio
- *   self-test   Verify MAC, WiMAX LDPC, S2 DSP record-chain, and 512-pt FFT/IFFT on device
+ *   self-test   Verify MAC, WiMAX LDPC, air command, and rhythm tracker on device
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
@@ -185,16 +185,6 @@ static int cmd_self_test(void) {
         return 1;
     }
 
-    /* Quick S2 DSP record-chain builder sanity check */
-    uint8_t dummy_dsp[16] = { 0xa0, 0x3c, 0xa0, 0x3c };
-    uint8_t chain[128];
-    int clen = s2_dsp_record_build(S2_DSP_REC_PMEM, 0x0002c000u, dummy_dsp, sizeof dummy_dsp, chain, sizeof chain);
-    int nrecs = 0;
-    if (clen <= 0 || s2_dsp_chain_find_end(chain, (size_t)clen, &nrecs) != 48 || nrecs != 1) {
-        fprintf(stderr, "fpvos_view: S2 DSP record chain check failed\n");
-        return 1;
-    }
-
     uint8_t cmd_buf[32], w_arg = 4;
     if (ar8030_build_air_cmd(1, AR8030_CMD_WIDTH, &w_arg, 1, cmd_buf, sizeof cmd_buf) != 13) {
         fprintf(stderr, "fpvos_view: air command build failed\n");
@@ -217,8 +207,8 @@ static int cmd_self_test(void) {
         return 1;
     }
 
-    printf("fpvos_view: self-test OK (MAC + WiMAX LDPC + S2 record + air-cmd + rhythm, DSP base 0x%08x)\n",
-           (unsigned)TG_S2DSP_RECORD_CHAIN_BASE);
+    printf("fpvos_view: self-test OK (MAC + WiMAX LDPC + air-cmd + rhythm, DSP image 0x%08x)\n",
+           (unsigned)TG_S2DSP_DSP_IMAGE_BASE);
     return 0;
 }
 
@@ -265,12 +255,10 @@ uint8_t *load_asset_file(const char *rel_name, size_t max_len, size_t *out_len) 
 }
 
 int fpvos_dsp_image_load(void) {
-    const char *on = getenv("FPVOS_DSP");
-    if (on && strcmp(on, "0") == 0) return 0;
     size_t bl = 0u, il = 0u;
     uint8_t *b = load_asset_file("fpvos_dsp_boot.bin", 4096u, &bl), *im = load_asset_file("fpvos_dsp.bin", 0x30000u, &il);
     int rc = b && im ? s2_bridge_dsp_image(b, bl, im, il) : -1;
-    if (rc != 0) fprintf(stderr, "fpvos_view: our DSP image is not staged, the stock one stays\n");
+    if (rc != 0) fprintf(stderr, "fpvos_view: could not stage the DSP image\n");
     free(b);
     free(im);
     return rc;

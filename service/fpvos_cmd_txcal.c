@@ -503,8 +503,6 @@ int cmd_tx_cal(int argc, char **argv) {
         .ap_hook_len     = ap_len,
         .l1c_hook        = l1c_hook,
         .l1c_hook_len    = l1c_len,
-        .dsp_payload     = NULL,
-        .dsp_payload_len = 0u,
         .widen_5g_band   = 1,
     };
 

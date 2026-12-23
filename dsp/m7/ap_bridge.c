@@ -86,11 +86,6 @@ static void dcache_clean_range(uint32_t addr, uint32_t len) {
 #define L1C_DTCM_RO_MIN     0x71200000u
 #define L1C_DTCM_RO_MAX     0x71290000u
 
-/* DSP <-> AP persistent worker mailbox in upper SHARERAM */
-#define MBOX_BASE           0x733f8000u
-#define MBOX_HEARTBEAT      (MBOX_BASE + 0x30u)
-
-
 /* L1C / RXDFE / IQ-dump registers (Goggles 3 zv902 fw 01.00.1600) */
 #define L1C_DUMP_BASE_PTR   0x71202780u
 #define L1C_RXDFE_DUMP_CTL  0x71203634u
@@ -116,8 +111,6 @@ static void dcache_clean_range(uint32_t addr, uint32_t len) {
 /* Quiet SHARERAM ring for RXDFE IQ_DUMP (outside 10/20 MHz stock RX pool 0x73200000..0x732effff) */
 #define IQ_RING_BASE        0x732f0000u
 #define IQ_RING_SUBFRAME    122880u
-#define IQ_RING_LEN         (6u * IQ_RING_SUBFRAME) /* 737,280 B (0xb4000 -> 0x733a4000) */
-#define IQ_CAPTURE_MAX      (6u * IQ_RING_SUBFRAME - 4096u) /* 733,184 B (~5.97 ms) */
 
 /* Volatile TX waveform staging buffer & safety bounds (0x733a8000..0x733c6000, <= 2.000 ms) */
 #define RF_NVRAM_BASE       0x73002800u
@@ -138,7 +131,6 @@ static void dcache_clean_range(uint32_t addr, uint32_t len) {
 
 #define CMD_READ_SHM        2u
 #define CMD_TUNE_5G         4u
-#define CMD_CAPTURE_IQ      6u
 #define CMD_WRITE_SHM       8u
 #define CMD_TX_INFO         11u
 #define CMD_TX_STAGE        12u
@@ -305,7 +297,7 @@ static uint32_t tune_5g(uint32_t nf, uint32_t bw_arg, uint32_t *out_ms) {
     return cur;
 }
 
-static void fill_rx_stats(uint32_t out[12], uint32_t second_word) {
+static void fill_rx_stats(uint32_t out[11], uint32_t second_word) {
     out[0]  = REG32(L1C_RF_CUR_NF);
     out[1]  = second_word;
     out[2]  = REG32(RXDFE_POWER(0u));
@@ -317,7 +309,6 @@ static void fill_rx_stats(uint32_t out[12], uint32_t second_word) {
     out[8]  = REG32(RXDFE_TICKS(2u));
     out[9]  = REG32(RXDFE_TICKS(3u));
     out[10] = REG32(L1C_SEARCH_BR);
-    out[11] = REG32(MBOX_HEARTBEAT);
 }
 
 static uint32_t g_tx_staged_samples;
@@ -609,7 +600,6 @@ static void rxgain_keep(void) {
  * pointer is seen inside a block gives its time. Stamped as the L1C stamps its copy of the same samples. */
 #define STREAM_F_RING       0x100u
 #define STREAM_F_HOLD       0x200u
-#define STREAM_F_CAL        0x400u
 #define STREAM_F_BOTH       0x1000u /* with both: antennas 0 and 1 combined */
 #define STREAM_F_DDC        0x800u /* with the ring: our DSP image resamples; such a slot is one chunk */
 #define DDC_BYTES           22400u
@@ -1006,8 +996,7 @@ static void track_block(uint32_t num) {
 
 /* Returns the slot's size on USB: a chunk or less if the DSP has worked on the block, else two with the samples as they are */
 __attribute__((noinline, minsize))
-static uint32_t ring_fill_slot(uint32_t b0, uint32_t b1, uint32_t src, uint32_t ant, uint32_t end_bb28,
-                           const volatile uint32_t *l1c, uint32_t cal, uint32_t ddc) {
+static uint32_t ring_fill_slot(uint32_t b0, uint32_t b1, uint32_t src, uint32_t ant, uint32_t end_bb28, uint32_t ddc) {
     volatile uint32_t *h = (volatile uint32_t *)(uintptr_t)b0;
     uint32_t len = 0u;
     if (g_make) { /* a reply's symbol may be at work: 100 us is far more than it takes */
@@ -1042,12 +1031,6 @@ static uint32_t ring_fill_slot(uint32_t b0, uint32_t b1, uint32_t src, uint32_t 
     h[9] = g_rr_bb;
     h[10] = src - IQ_RING_BASE;
     h[11] = SEARCH_IS_HELD();
-    if (cal) {
-        const volatile uint32_t *p =
-            (const volatile uint32_t *)(uintptr_t)(FIQ_RING_BASE + ((l1c[8] - 1u) & (FIQ_RING_SLOTS - 1u)) * FIQ_SLOT_BYTES);
-        h[11] = p[3];
-        for (uint32_t i = 0u; i < 4u; i++) h[12u + i] = p[16u + 1000u + i];
-    }
     uint32_t n0 = FIQ_CHUNK_BYTES - 64u, wire = 2u * FIQ_CHUNK_BYTES;
     if (by_dsp && dsp_done(src, b0 + 64u, ddc, len)) {
         if (ddc) {
@@ -1325,25 +1308,6 @@ static void ring_begin(uint32_t base, uint32_t ant) {
     REG32(L1C_RXDFE_DUMP_CTL) = IQ_RING_GO(g_comb_on ? 3u : 1u << ant);
 }
 
-static uint32_t capture_iq_block(uint32_t ant_mask, uint32_t want_bytes) {
-    uint32_t base = get_live_dump_base();
-    iq_ring_prepare(base);
-    REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = IQ_RING_GO(ant_mask & 0xfu);
-
-    uint32_t got = 0u, t0 = XTASK_GET_TICK();
-    while (XTASK_GET_TICK() - t0 < 400u) {
-        uint32_t cur = REG32(base + 0x5cu);
-        if (cur >= IQ_RING_BASE && cur < IQ_RING_BASE + IQ_RING_LEN) {
-            got = cur - IQ_RING_BASE;
-            if (got >= want_bytes) break;
-        }
-        /* Do not sleep through the last 150 KB (~1.2 ms) */
-        if (got > 0u && want_bytes > got + 150000u) VTASK_DELAY(1u);
-    }
-    iq_ring_stop(base);
-    return (got >= want_bytes) ? want_bytes : (got & ~3u);
-}
-
 static int usb_send_all(void *dev, const uint8_t *src, uint32_t len) {
     uint32_t sent = 0u, retries = 0u;
     while (sent < len) {
@@ -1450,25 +1414,10 @@ static void fpvos_ap_task(void *arg) {
             }
             uint32_t settle_ms = 0u;
             uint32_t cur = tune_5g(nf, bw, &settle_ms);
-            uint32_t stats[12];
+            uint32_t stats[11];
             fill_rx_stats(stats, settle_ms);
             send_rsp(opened, CMD_TUNE_5G, (cur == nf) ? 0u : 0xe0000004u,
                      stats, (uint32_t)sizeof(stats));
-            break;
-        }
-        case CMD_CAPTURE_IQ: {
-            uint32_t ant_mask = req->a0 ? (req->a0 & 0xfu) : 0x01u;
-            uint32_t want = req->a1 & ~63u;
-            if (want == 0u || want > IQ_CAPTURE_MAX) {
-                send_rsp(opened, CMD_CAPTURE_IQ, 0xe0000005u, NULL, 0u);
-                break;
-            }
-            uint32_t got = capture_iq_block(ant_mask, want);
-            if (got == 0u) {
-                send_rsp(opened, CMD_CAPTURE_IQ, 0xe0000006u, NULL, 0u);
-                break;
-            }
-            send_rsp(opened, CMD_CAPTURE_IQ, 0u, (const void *)(uintptr_t)IQ_RING_BASE, got);
             break;
         }
         case CMD_WRITE_SHM: {
@@ -1688,10 +1637,10 @@ static void fpvos_ap_task(void *arg) {
             }
             volatile uint32_t *l1c = (volatile uint32_t *)(uintptr_t)L1C_CTRL_BASE;
             /* Clear FIQ1 ring headers and arm L1C 1 kHz copy */
-            uint32_t ring = req->a0 & STREAM_F_RING, hold = req->a0 & STREAM_F_HOLD, cal = req->a0 & STREAM_F_CAL;
+            uint32_t ring = req->a0 & STREAM_F_RING, hold = req->a0 & STREAM_F_HOLD;
             uint32_t ddc = req->a0 & STREAM_F_DDC;
             g_comb_want = ddc && ant_sel < 2u && (req->a0 & STREAM_F_BOTH);
-            for (uint32_t s = 0u; (!ring || cal) && s < FIQ_RING_SLOTS; s++) { /* else our DSP image may be staged there */
+            for (uint32_t s = 0u; !ring && s < FIQ_RING_SLOTS; s++) { /* else our DSP image may be staged there */
                 REG32(FIQ_RING_BASE + s * FIQ_SLOT_BYTES) = 0u;
             }
             async_pool_init();
@@ -1704,8 +1653,9 @@ static void fpvos_ap_task(void *arg) {
                 if (ant_sel > 3u) ant_sel = 1u;
                 g_rr_fast = RX_RATE2 == FIQ_MAGIC;
                 ring_begin(dump, ant_sel);
+            } else {
+                l1c[0u] = FIQ_MAGIC;
             }
-            if (!ring || cal) l1c[0u] = FIQ_MAGIC;
             __asm__ volatile("dsb sy" ::: "memory");
 
             /* Send 16-byte FPVS response header committing exact stream length */
@@ -1791,7 +1741,7 @@ static void fpvos_ap_task(void *arg) {
                             continue;
                         }
                     }
-                    wire = ring_fill_slot(b0, b1, best_base, ant_sel, end_bb28, l1c, cal, ddc);
+                    wire = ring_fill_slot(b0, b1, best_base, ant_sel, end_bb28, ddc);
                     goto filled;
                 }
                 /* Copy active 64 B header + 61,440 B IQ (61,504 B = 32,768 + 28,736; multiple of 128 B) + seq_tail */

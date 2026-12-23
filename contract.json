@@ -111,8 +111,6 @@
     "fiq_ring_slots": 4,
     "fiq_slot_bytes": 65536,
     "fiq_payload_bytes": 61440,
-    "record_chain_base": 1931476992,
-    "boot_stub_base": 1932787712,
     "dsp_ctl_base": 1343029248,
     "dsp_crg_base": 1342255104,
     "dsp_pmu_base": 1073758208,
@@ -124,9 +122,6 @@
     "dsp_magic": 1146507334,
     "rfc_spi_base": 1375766528,
     "l1c_rx_gain_word": 1898364968,
-    "l1c_rx_gain_table_ptr": 1898365152,
-    "shareram_ring_base": 1932001280,
-    "rxdfe_ping_base": 1932132352,
-    "rxdfe_pong_base": 1932263424
+    "l1c_rx_gain_table_ptr": 1898365152
   }
 }
