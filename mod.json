@@ -100,6 +100,11 @@
       }
     },
     "images": {
+      "fpvos_ap.bin": {
+        "src": "dsp/m7/ap_fpvos.c",
+        "ld": "dsp/m7/ap_fpvos.ld",
+        "max": 163840
+      },
       "fpvos_ap_hook.bin": {
         "src": "dsp/m7/ap_bridge.c",
         "ld": "dsp/m7/ap_bridge.ld",
