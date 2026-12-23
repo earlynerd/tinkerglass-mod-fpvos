@@ -627,7 +627,6 @@ static void rxgain_keep(void) {
 #define STREAM_F_DDC        0x800u /* with the ring: our DSP image resamples; such a slot is one chunk */
 #define DDC_BYTES           22400u
 #define RX_RATE2            REG32(L1C_CTRL_BASE + 0x90u) /* FIQ_MAGIC: the L1C receives at 11.2 MS/s */
-#define RX_4ANT             REG32(L1C_CTRL_BASE + 0x94u) /* FIQ_MAGIC: 4-ant 4x8-bit packed RXDFE dump */
 #define RING_BLOCK          (g_rr_fast ? 89600u : IQ_RING_SUBFRAME)
 #define RING_BLOCKS         (g_rr_fast ? 8u : 6u)
 #define RING_BLOCKS_MAX     8u
@@ -1302,13 +1301,46 @@ static void iq_ring_prepare(uint32_t base) {
     __asm__ volatile("dsb sy\n\t" ::: "memory");
 }
 
+/* Align all 4 Band-2 (5.8 GHz) RXDFE paths to mode 2 so multi-antenna RXDFE packing
+ * produces clean, zero-skew 8 B/sample records (same delay: [c0,c1,c2,c3] -> [0,c0,c1,c2+c3]). */
+#define L1C_CAL_MODE(a)   ((uint32_t)TG_S2DSP_L1C_RXDFE_CAL_TABLE_AXI + 2u * 0x70u + (a) * 0x1cu)
+#define L1C_CAL_RESULT(a) ((uint32_t)TG_S2DSP_L1C_IQ_CAL_SHM + 2u * 0x120u + (a) * 0x24u)
+__attribute__((noinline, minsize))
+static uint32_t cal_align(void) {
+    uint32_t changed = 0u;
+    for (uint32_t i = 0u; i < 4u; i++) {
+        const uint32_t e = REG32(L1C_CAL_MODE(i));
+        if ((e & 0xffffu) || ((e >> 16) & 0xffu) != 3u) continue;
+        const uint32_t w1 = REG32(L1C_CAL_MODE(i) + 4u), w2 = REG32(L1C_CAL_MODE(i) + 8u);
+        const int32_t c0 = (int16_t)(w1 & 0xffffu), c1 = (int16_t)(w1 >> 16),
+                      c2 = (int16_t)(w2 & 0xffffu), c3 = (int16_t)(w2 >> 16);
+        const int32_t t3 = c2 + c3;
+        if (t3 > 511 || t3 < -512) continue;
+        const uint32_t r = L1C_CAL_RESULT(i);
+        if ((REG32(r + 0x90u) & 0xffu) == 3u && REG32(r + 0xb0u)) {
+            REG32(r + 0x90u) = (REG32(r + 0x90u) & ~0xffu) | 2u;
+            REG32(r + 0x94u) = 0u;
+            REG32(r + 0x98u) = (uint32_t)c0;
+            REG32(r + 0x9cu) = (uint32_t)c1;
+            REG32(r + 0xa0u) = (uint32_t)t3;
+        }
+        REG32(L1C_CAL_MODE(i) + 4u) = (uint32_t)c0 << 16;
+        REG32(L1C_CAL_MODE(i) + 8u) = ((uint32_t)c1 & 0xffffu) | ((uint32_t)t3 << 16);
+        REG32(L1C_CAL_MODE(i)) = (e & ~0xff0000u) | (2u << 16);
+        changed = 1u;
+    }
+    if (changed) __asm__ volatile("dsb sy" ::: "memory");
+    return changed;
+}
+
 /* The dump ring from its start, one antenna, two (16-bit), or four (4x8-bit) if wanted and DSP runs */
 __attribute__((noinline, minsize))
 static void ring_begin(uint32_t base, uint32_t ant) {
+    g_comb_on = (g_rr_fast && g_dsp_state == DSP_RUNS) ? g_comb_want : 0u;
+    if (g_comb_on && cal_align()) VTASK_DELAY(4u);
     iq_ring_prepare(base);
     for (uint32_t i = 0u; i < RING_BLOCKS_MAX; i++) g_rr_sf[i] = 0u;
     g_rr_rd = 0u;
-    g_comb_on = (g_rr_fast && g_dsp_state == DSP_RUNS) ? g_comb_want : 0u;
     g_comb_tlm = g_comb_tlm2 = 0u;
     fpvos_comb_init_n(&g_comb, g_comb_on == 2u ? 4u : 2u, ant);
     REG32(L1C_RXDFE_DUMP_CTL) = IQ_RING_GO(g_comb_on == 2u ? 0x0fu : g_comb_on ? 3u : 1u << ant);
@@ -1693,12 +1725,6 @@ static void fpvos_ap_task(void *arg) {
             if (ring) {
                 if (ant_sel > 3u) ant_sel = 1u;
                 g_rr_fast = RX_RATE2 == FIQ_MAGIC;
-                uint32_t want4 = (g_rr_fast && g_comb_want == 2u) ? FIQ_MAGIC : 0u;
-                if (RX_4ANT != want4) {
-                    RX_4ANT = want4;
-                    __asm__ volatile("dsb sy" ::: "memory");
-                    VTASK_DELAY(4u);
-                }
                 ring_begin(dump, ant_sel);
             }
             if (!ring || cal) l1c[0u] = FIQ_MAGIC;
@@ -1770,7 +1796,6 @@ static void fpvos_ap_task(void *arg) {
                     if (!g_rr_fast && SEARCH_IS_HELD()) {
                         if (g_dsp_state == DSP_ARMED) dsp_swap(l1c);
                         if (g_dsp_state == DSP_RUNS) { /* it takes the samples at 11.2 MS/s */
-                            RX_4ANT = g_comb_want == 2u ? FIQ_MAGIC : 0u;
                             RX_RATE2 = FIQ_MAGIC;
                             __asm__ volatile("dsb sy" ::: "memory");
                             iq_ring_stop(dump);
