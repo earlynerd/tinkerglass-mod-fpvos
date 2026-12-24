@@ -336,6 +336,16 @@ static enum fpvos_l1c_status rxdfe_start(uint32_t ant_mask, uint32_t rate_mode,
     }
     cm7_dsb();
 
+    /* Align RXDFE + DUMP_DMA start ~85 us before a BB_TIMER_0 subframe rollover (tick in
+     * [112000..113000], ~911..920 us). Accounting for MDM_SEQ0's ~22 us trigger delay,
+     * each 1 ms block starts at ~935 us of sf-1 (reaching RING_INSIDE=12288 at ~72 us of sf)
+     * and finishes at ~935 us of sf — strictly inside one subframe so ring_watch() never
+     * sees a block straddling the sf rollover and never jitters end_bb28 by +/-1 ms. */
+    for (uint32_t w = 0u; w < 400000u; w++) {
+        uint32_t t = bb_timer_read() & 0xfffffu;
+        if (t >= 112000u && t < 113000u) break;
+        cm7_nop();
+    }
     rxdfe_fire_start_seq(mask);
     return FPVOS_L1C_OK;
 }

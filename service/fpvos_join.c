@@ -1498,6 +1498,7 @@ int cmd_join(int argc, char **argv) {
         ok = 0;
     }
     if (ant == 2u || ant == 3u || g_join_spi_port == AR8030_S2_RX_5G_SPI_PORT) fe.rx_mute = 0u; /* it is for ant 0 and 1 */
+    if (comb_ants == 4 && l1c_lite) fe.rx_off = 1u; /* RFIC1 hosts ANT2/3 RX + 5.8 GHz TX: mute ANT2/3 during TX */
     if (comb_ants == 4 && stream_f && fe.rx_mute) stream_f |= S2_STREAM_F_QUAD;
     else if (comb_ants == 2 && stream_f && ant < 2u && fe.rx_mute) stream_f |= S2_STREAM_F_BOTH;
     if (!ok || !assets || lat < -100000 || lat > 4 * 122880 || c->ul_us < 0.0 || c->ul_us > 20000.0) {

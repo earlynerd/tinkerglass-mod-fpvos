@@ -173,12 +173,12 @@ static enum fpvos_l1c_status handle_tune(uint32_t freq_arg, uint32_t mode_arg, i
     if (st != FPVOS_L1C_OK) return st;
 
     if (!fast_retune) {
+        if (!g_tx_inited) g_mbox.txdfe2_id = txdfe2_init();
         st = rxdfe_start(ant_mask, rate_mode, g_mbox.nco_step, 0u);
         if (st != FPVOS_L1C_OK) {
             rfic_stop_all(ant_mask);
             return st;
         }
-        g_mbox.txdfe2_id = txdfe2_init();
         g_prev_sf = (bb_timer_read() >> 20) & 0x3ffu;
     }
 
