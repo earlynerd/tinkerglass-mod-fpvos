@@ -25,8 +25,13 @@ static const struct { int index, mhz, number; } FPVOS_CH[] = { { 23, 5740, 8 }, 
 #define FPVOS_NCH ((int)(sizeof FPVOS_CH / sizeof *FPVOS_CH))
 
 /* What is chosen: a channel's index, or */
-#define FPVOS_CH_AUTO 0
-#define FPVOS_CH_HOP  (-2)
+#define FPVOS_CH_FIXED 1
+#define FPVOS_CH_AUTO  0
+#define FPVOS_CH_HOP   (-2)
+
+static inline int fpvos_ch_mode(int chosen) {
+    return chosen == FPVOS_CH_AUTO || chosen == FPVOS_CH_HOP ? chosen : FPVOS_CH_FIXED;
+}
 
 static inline int fpvos_ch_row(int index) {
     for (int i = 0; i < FPVOS_NCH; i++) if (FPVOS_CH[i].index == index) return i;

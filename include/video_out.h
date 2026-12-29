@@ -25,18 +25,14 @@ extern "C" {
 
 typedef struct fpvos_video_out fpvos_video_out;
 
-#define FPVOS_STRIPS_MAX 4
-
-/* "Picture Size": pictures opened from now on are this many percent of the panel's */
-void fpvos_video_picture_size(int percent);
-
 /* Open VC8000D hardware decoder + VIDEO0 display plane (VOP0) and acquire the
- * core.display gui_hide lease so the picture is visible beneath the UI. 1280x720 or 864p is enlarged to the whole panel.
- * strips: how many a picture comes in (2..FPVOS_STRIPS_MAX), else whole ones. Then the decoders open only with the first pictures, of one kind or
- * the other: one that opens beside another that already decodes has restarted the goggles (fpvos_strips_gate.h).
+ * core.display gui_hide lease so the picture is visible beneath the UI. The decoder is set up with the first access unit that has the stream's
+ * own size in it (`width`, `height` count only for H.264); 1280x720 is enlarged to the whole panel.
  * hide_gui: 0 no lease. While the UI shows it gets all the buttons.
  * Returns NULL on failure (e.g. non-goggles host or display unavailable). */
-fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui, int strips);
+/* "Picture Size": pictures opened from now on are this many percent of the panel's */
+void fpvos_video_picture_size(int percent);
+fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui);
 
 /* DJI's UI over the picture: hidden (no button reaches it), shown, or unseen: invisible, but with the buttons the lease
  * does not keep, so that down still opens its quick bar. */
@@ -58,13 +54,25 @@ int fpvos_video_overlay_show_dirty(fpvos_video_out *v, const uint32_t *argb, con
 /* Submit one Annex-B Access Unit (H.265/H.264 NAL units with 00 00 00 01). */
 int fpvos_video_submit_au(fpvos_video_out *v, const uint8_t *au, size_t len, uint64_t pts_us);
 
-/* Strip k's access unit, for pictures in strips: each strip is an H.265 stream with a decoder of its own, and the 2D engine puts the decoded ones
- * together. overlap: rows coded past each join. pts_us: one value for all strips of a picture, rising. Not 0: not taken */
+/* A picture in strips (kestrel-air): each strip is its own H.265 stream with a decoder of its own, and the 2D engine
+ * stacks the decoded strips into the picture. `n` strips (2..FPVOS_STRIPS_MAX) are taken from now on; once a strip
+ * decoder is open the number stays. */
+#define FPVOS_STRIPS_MAX 4
+void fpvos_video_strips(fpvos_video_out *v, int n);
+/* Strip k's access unit; overlap: rows coded past each join. pts_us: one value for all strips of a picture, rising.
+ * Not 0: not taken. */
 int fpvos_video_submit_strip(fpvos_video_out *v, unsigned k, unsigned overlap, const uint8_t *au, size_t len, uint64_t pts_us);
-/* It does not work: whole pictures then, in another process */
-int fpvos_video_strips_failed(const fpvos_video_out *v);
-/* Pictures put together so far */
+/* The decoder cannot do it: ask the air unit for whole pictures. */
+int fpvos_video_strips_failed(fpvos_video_out *v);
+/* Pictures put together from strips so far */
 uint32_t fpvos_video_strips_joined(const fpvos_video_out *v);
+
+/* Another stream: the decoder's program ends and a new one starts. The last picture stays on the panel until the new stream has
+ * one. Waits a little; no submit may run meanwhile. The number of strips is to be set again. -1: the video cannot go on in this
+ * program. The arguments as for fpvos_video_open. */
+int fpvos_video_again(fpvos_video_out *v, int codec, int width, int height);
+/* It ended by itself: fpvos_video_again */
+int fpvos_video_decoder_gone(const fpvos_video_out *v);
 
 /* Release GUI lease, display plane, and decoder resources. */
 void fpvos_video_close(fpvos_video_out *v);
@@ -79,11 +87,11 @@ void fpvos_video_stats(const fpvos_video_out *v, uint32_t *decoded,
 int fpvos_video_follow(fpvos_video_out *v, unsigned fps);
 /* The camera's pictures and the screen's refreshes a second, and over how many seconds they were counted. 0: not yet */
 void fpvos_video_rates(fpvos_video_out *v, double *camera_hz, double *camera_s, double *screen_hz, double *screen_s);
-/* The camera held to the screen's refresh (fpvos_lead.h) while the panel does not follow the camera instead. fastest_hz: the most pictures a second
- * the camera makes then (`camlock=`), 0: it is let be */
+/* The camera held to the screen's refresh (fpvos_lead.h), where the panel does not follow the camera instead.
+ * fastest_hz: the fastest the air unit's camera goes, as its camlock= says; 0: leave the camera alone. */
 void fpvos_video_lead_camera(fpvos_video_out *v, double fastest_hz, int tight);
-/* What to tell the air unit's camera: a frame in us x 256 (0: let go) and the low half of a capture time. Returns the number of this request, a new
- * one when there is something to say */
+/* What to tell the air unit's camera: a frame of its grid (us x 256, 0: let go) and the low 32 bits of a capture time
+ * on it. Returns the number of this request, which is new when there is something to say. */
 uint32_t fpvos_video_lead(fpvos_video_out *v, uint32_t *period_q8, uint32_t *anchor);
 /* The picture in a box of the panel instead of its usual place: every picture scaled into FPVOS_SLOT_W x FPVOS_SLOT_H
  * at x, y (even) by the goggles' 2D engine, at the camera's rate. on 0: back to the usual place. Returns 0 while the

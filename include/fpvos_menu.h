@@ -48,23 +48,23 @@ typedef enum {
     FPVOS_SET_KEPT,
     /* kept by the air unit itself */
     FPVOS_SET_MODE = FPVOS_SET_KEPT, FPVOS_SET_ASPECT, FPVOS_SET_PWR_MODE, FPVOS_SET_PWR, FPVOS_SET_STANDBY,
-    FPVOS_SET_CHANNEL, FPVOS_SET_BIND, FPVOS_SET_SEARCH, FPVOS_SET_RECORD, FPVOS_SET_STATS,
+    FPVOS_SET_CHANNEL, FPVOS_SET_CHANNEL_MODE, FPVOS_SET_BIND, FPVOS_SET_SEARCH, FPVOS_SET_RECORD, FPVOS_SET_STATS,
     FPVOS_SET_COUNT,
     FPVOS_SET_NONE = -1
 } fpvos_menu_set;
 
 /* What the menu asks of its owner */
-typedef enum { FPVOS_ACT_SEND, FPVOS_ACT_BIND, FPVOS_ACT_MOVE, FPVOS_ACT_SAVE, FPVOS_ACT_SEARCH, FPVOS_ACT_RECORD } fpvos_act_type;
+typedef enum { FPVOS_ACT_SEND, FPVOS_ACT_BIND, FPVOS_ACT_MOVE, FPVOS_ACT_SAVE, FPVOS_ACT_SEARCH, FPVOS_ACT_RECORD, FPVOS_ACT_CH_MODE } fpvos_act_type;
 typedef struct {
     uint8_t type, cmd, len, data[6]; /* SEND: an air command */
-    int     channel;                 /* MOVE */
+    int     channel;                 /* MOVE; CH_MODE: FPVOS_CH_* */
 } fpvos_menu_act;
 
 typedef struct {
     int  id; /* fpvos_menu_set, or FPVOS_SET_NONE for a heading or a reading */
     int  heading, disabled, editable, action;
     char name[24], value[48];
-    const char *reason; /* why it is disabled, or NULL */
+    const char *reason; /* why it is disabled, or how it goes; NULL */
     const char *help;   /* what the row does, or NULL */
 } fpvos_menu_row;
 
@@ -77,6 +77,8 @@ typedef struct {
 /* What the goggles know; the owner sets it before each use. */
 typedef struct {
     int linked, can_send, binding, armed;
+    int bind_s;     /* the pairing window's seconds left */
+    int bind_state; /* FPVOS_BIND_* (fpvos_bind.h): a result is shown for a moment */
     int bind_armed; /* armed, or armed until the link was lost a moment ago: no pairing window is opened */
     int no_buzzer; /* DJI's buzzer was not found */
     int recording;                      /* a recording is being written */
@@ -84,11 +86,13 @@ typedef struct {
     int free_mb;                        /* room left there, -1: not known */
     int searching;                      /* the number of the channel a search is listening on, 0: none */
     int channel;                        /* the one in use */
+    int channel_mode;                   /* FPVOS_CH_*: fixed, AUTO or AUTO HOP */
     int width_mhz;                      /* the link's, 0: not known */
     const uint8_t *channels;            /* the ones it can move to */
     const uint16_t *mhz;
     int channel_count;
     const ar8030_air_report *air;
+    int strips_failed; /* a number of strips that is not tried again, 0: none */
 } fpvos_menu_world;
 
 typedef struct {

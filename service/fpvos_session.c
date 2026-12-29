@@ -28,12 +28,14 @@
 #include "fpvos_view_internal.h"
 #include "fpvos_channels.h"
 #include "fpvos_rate.h"
+#include "fpvos_strips_gate.h"
 #include "fpvos_unit.h"
 #include "fpvos_video.h"
 #include "fpvos_width.h"
 #include "tg_contract.h"
 #include "tg_fpvos_contract.h"
 #include "tg_status.h"
+#include "video_dec.h"
 
 #define POLL_MS 100
 #define STOP_MS 45000   /* for the child to put DJI's firmware back */
@@ -334,9 +336,25 @@ int fpvos_setting_sync(void) {
     return *setting(TG_FPVOS_SYNC_KEY, line, sizeof line) != '0';
 }
 
+static int strips_tries_file(int strips, int *exists) {
+    char path[320], line[32];
+    FILE *f = data_path(path, sizeof path, TG_FPVOS_STRIPS_TRY_FILE) == 0 ? fopen(path, "re") : NULL;
+    if (exists) *exists = f != NULL;
+    if (!f) return 0;
+    const size_t n = fread(line, 1u, sizeof line - 1u, f);
+    line[n] = 0;
+    fclose(f);
+    return fpvos_strips_tries(line, strips);
+}
+
 void fpvos_strips_try(int strips) {
-    char text[16] = "", path[320];
-    if (strips) snprintf(text, sizeof text, "%d\n", strips);
+    char text[24] = "", path[320];
+    if (strips < 0) {
+        snprintf(text, sizeof text, "%d %d\n", -strips, FPVOS_STRIPS_TRIES);
+    } else if (strips > 0) {
+        const int tries = strips_tries_file(strips, NULL) + 1;
+        snprintf(text, sizeof text, "%d %d\n", strips, tries);
+    }
     if (data_put(TG_FPVOS_STRIPS_TRY_FILE, text) != 0) printf("session: %s: %s\n", TG_FPVOS_STRIPS_TRY_FILE, strerror(errno));
     const int dir = strips && data_path(path, sizeof path, "") == 0 ? open(path, O_RDONLY | O_CLOEXEC) : -1; /* its name has to be there too */
     if (dir < 0) return;
@@ -345,10 +363,11 @@ void fpvos_strips_try(int strips) {
 }
 
 int fpvos_strips_tried(int strips) {
-    char line[16];
-    const int was = atoi(data_line(TG_FPVOS_STRIPS_TRY_FILE, line, sizeof line));
-    if (was && was != strips) fpvos_strips_try(0);
-    return was && was == strips;
+    int exists = 0;
+    const int tries = strips_tries_file(strips, &exists);
+    if (strips > 1 && tries) return tries >= FPVOS_STRIPS_TRIES;
+    if (exists) fpvos_strips_try(0);
+    return 0;
 }
 
 void fpvos_setting_air_set(int32_t want[FPVOS_SETS]) {
@@ -509,6 +528,20 @@ static int child_wait(pid_t pid) {
     }
 }
 
+/* The receiver's own programs, the decoder's and the panel's guard, come to us when it is gone. No receiver is started before
+ * they have ended: two decoders at a time can take the goggles down. 0, or -1 if one does not end. */
+#define GONE_MS 10000
+static int leftovers_wait(void) {
+    const int64_t t0 = mono_ms();
+    for (;;) {
+        const pid_t w = waitpid(-1, NULL, WNOHANG);
+        if (w < 0 && errno == ECHILD) return 0;
+        if (w > 0) continue;
+        if (mono_ms() - t0 > GONE_MS) return -1;
+        usleep(5000);
+    }
+}
+
 static const char *end_text(int code) {
     switch (code) {
     case FPVOS_END_RADIO:       return "The radio did not start";
@@ -521,6 +554,7 @@ static const char *end_text(int code) {
     case FPVOS_END_NO_MODE:     return "The air unit has no such video mode";
     case FPVOS_END_MOVED:       return "Changing channel";
     case FPVOS_END_BIND:        return "Pairing changed";
+    case FPVOS_END_DECODER:     return "The video decoder did not start";
     default:                    return "The receiver crashed";
     }
 }
@@ -539,6 +573,9 @@ int cmd_session(int argc, char **argv) {
     }
     log_open();
     fpvos_session_status_on();
+#ifdef __linux__
+    (void)prctl(PR_SET_CHILD_SUBREAPER, 1); /* see leftovers_wait() */
+#endif
 
     char channel_file[320] = "";
     (void)left(); /* meant for an earlier one */
@@ -565,7 +602,14 @@ int cmd_session(int argc, char **argv) {
             break;
         }
         code = child_wait(pid);
+        if (leftovers_wait() != 0) {
+            printf("session: a program of the receiver does not end: no other is started\n");
+            code = FPVOS_END_DECODER;
+            break;
+        }
         if (g_stop) break;
+        /* its decoder kept failing as a program of its own: from now on within the receiver, as before there was one */
+        if (code == FPVOS_END_DECODER) (void)setenv(VIDEO_DEC_ENV, "here", 1);
         again = fpvos_session_again(&policy, code, mono_ms() - t0);
         detail = end_text(code);
         if (code == FPVOS_END_LOST || code == FPVOS_END_NO_MODE || code == FPVOS_END_MOVED) pair = 0; /* it was heard and has had its replies */

@@ -24,7 +24,9 @@
 #include <sys/sysinfo.h>
 #endif
 
+#include "fpvos_apply.h"
 #include "fpvos_beep.h"
+#include "fpvos_bind.h"
 #include "fpvos_channels.h"
 #include "fpvos_cpu_account.h"
 #include "fpvos_hud.h"
@@ -45,6 +47,7 @@ int fpvos_run_file(char *out, size_t cap, const char *name);
 
 #define UI_HUD_FRAME_US   100000u  /* at most 10 drawings a second for changing figures */
 #define UI_HUD_SLOW_US    500000u  /* back off if drawing takes longer */
+#define UI_APPLY_MAX_US   15000000u /* max "Applying..." hold before fade out */
 #define UI_BAR_US         5000000u /* DJI quick bar idle hold */
 #define UI_NO_PICTURE_US  1500000u /* idle screen covers video after this long without pictures */
 #define UI_FADE_US        400000u  /* idle screen fade-out duration */
@@ -73,6 +76,10 @@ struct fpvos_ui {
     uint32_t         osd_seq;
     int              menu_linked;
     uint8_t          channel;
+    int              channel_mode;
+    int              strips_failed;
+    int              bind_state;
+    int              bind_s;
     int              fc_armed;
     int              armed_last;
     uint64_t         armed_us;
@@ -80,6 +87,10 @@ struct fpvos_ui {
     int              free_mb;
     uint32_t         ap_peer;
     uint64_t         last_video_us; /* __atomic */
+    int              again;         /* __atomic: video restarting */
+    uint64_t         again_us;      /* __atomic: when video restart began */
+    uint32_t         again_from;    /* __atomic: decoded count before new video */
+    int              picture_pct;   /* __atomic: target picture size 60..100 */
     int              searching;     /* __atomic: channel number or 0 */
     int              stop_req;      /* __atomic: BACK pressed on closed menu */
     int              pair_failed;   /* __atomic: passed to fpvos_ui_stop */
@@ -129,11 +140,14 @@ static fpvos_menu_world ui_world(fpvos_ui *u) {
     const fpvos_menu_world w = {
         .linked = u->menu_linked,
         .can_send = u->cfg.live_tx,
-        .binding = u->cfg.pairing && !u->menu_linked,
+        .binding = u->bind_state == FPVOS_BIND_RUNNING && !u->menu_linked,
+        .bind_s = u->bind_s,
+        .bind_state = u->bind_state,
         .searching = __atomic_load_n(&u->searching, __ATOMIC_RELAXED),
         .armed = u->menu_linked && (u->fc_armed >= 0 ? u->fc_armed : a->low_setting == 1 && a->low_power == 0),
         .bind_armed = !u->menu_linked && u->armed_last && ui_now_us() - u->armed_us < 30000000u,
         .channel = u->channel,
+        .channel_mode = u->channel_mode,
         .width_mhz = u->hud_data.width_mhz,
         .no_buzzer = u->no_buzzer,
         .recording = u->hud_data.rec_s >= 0,
@@ -143,6 +157,7 @@ static fpvos_menu_world ui_world(fpvos_ui *u) {
         .mhz = mhz,
         .channel_count = FPVOS_NCH,
         .air = a,
+        .strips_failed = u->strips_failed,
     };
     return w;
 }
@@ -358,8 +373,11 @@ static void *ui_hud_worker(void *ctx) {
     char busy[320];
     snprintf(busy, sizeof busy, "%s/%s", fpvos_run_root(), TG_FILE_UI_BUSY);
     const size_t bytes = (size_t)FPVOS_HUD_W * FPVOS_HUD_H * 4u;
-    const int pic_pct = u->cfg.picture_size;
-    uint32_t *small = pic_pct > 0 && pic_pct < 100 ? malloc(bytes) : NULL;
+    int picture_pct = u->cfg.picture_size > 0 && u->cfg.picture_size < 100 ? u->cfg.picture_size : 100;
+    uint32_t *small = picture_pct < 100 ? malloc(bytes) : NULL;
+    if (picture_pct < 100 && !small) picture_pct = 100;
+    uint64_t apply_seen = 0u, applied_at = 0u;
+    int applying = 0;
 
     ui_screen *sc = ui_screen_new(u);
     pthread_t mover;
@@ -375,10 +393,10 @@ static void *ui_hud_worker(void *ctx) {
         fpvos_hud_data data;
         ar8030_air_report air;
         int linked, can_send, binding, armed, channel, dji, searching;
-        unsigned veil;
+        unsigned veil, dim;
         uint32_t osd_seq;
         char clock[12], stats[80];
-        int bound;
+        int bound, bind_s, bind_state;
         uint32_t peer;
     } was, is, hud_is;
     memset(&was, 0, sizeof was);
@@ -395,8 +413,8 @@ static void *ui_hud_worker(void *ctx) {
     if (fpvos_run_file(path, sizeof path, TG_FPVOS_NO_BUZZER_FILE) == 0) u->no_buzzer = access(path, F_OK) == 0;
     int temp = AR8030_NO_TEMP, pct = -1, room = -1;
     char stats[80] = "", rec_why[16] = "";
-    uint64_t rec_why_us = 0u, bound_us = 0u, lock_us = 0u, locked_us = 0u, stats_at = 0u, picture_at = 0u;
-    int was_binding = 0;
+    uint64_t rec_why_us = 0u, lock_us = 0u, locked_us = 0u, stats_at = 0u, picture_at = 0u;
+    int was_bind = FPVOS_BIND_IDLE;
 
     while (sc && !__atomic_load_n(&u->hud_done, __ATOMIC_ACQUIRE)) {
         int wait_ms = 100;
@@ -462,17 +480,35 @@ static void *ui_hud_worker(void *ctx) {
         is.data.frozen = linked_at && last >= linked_at && now > last && now - last > 400000u;
         memcpy(&is.air, &u->menu_air, sizeof is.air);
 
-        const int picture = last && (is.menu.want[FPVOS_SET_NO_SIGNAL] == 1 || now < last || now - last < UI_NO_PICTURE_US);
+        /* Seamless video restart: last picture stays dimmed with "Applying..." until the first new frame arrives. */
+        const uint64_t asked = __atomic_load_n(&u->again_us, __ATOMIC_RELAXED);
+        if (asked != apply_seen) apply_seen = asked, applying = picture_at != 0u, applied_at = 0u;
+        if (applying && !__atomic_load_n(&u->again, __ATOMIC_ACQUIRE)) {
+            uint32_t decoded = 0u;
+            fpvos_video_stats(u->vout, &decoded, NULL, NULL, NULL);
+            if (decoded != __atomic_load_n(&u->again_from, __ATOMIC_RELAXED)) applying = 0, applied_at = now;
+        }
+        if (applying && now > asked && now - asked > UI_APPLY_MAX_US) applying = 0, applied_at = now;
+        is.dim = fpvos_apply_dim(applying, asked, applied_at, now);
+        if (!is.dim && !applying) applied_at = 0u;
+        if (applying) is.data.frozen = 0;
+        const int pct_want = __atomic_load_n(&u->picture_pct, __ATOMIC_RELAXED);
+        const int size_now = pct_want > 0 && pct_want < 100 ? pct_want : 100;
+        const int resized = !applying && size_now != picture_pct;
+        if (resized) picture_pct = size_now;
+        if (picture_pct < 100 && !small && !(small = malloc(bytes))) picture_pct = 100;
+        const int shrunk = picture_pct < 100;
+
+        const int picture = applying || (last && (is.menu.want[FPVOS_SET_NO_SIGNAL] == 1 || now < last || now - last < UI_NO_PICTURE_US));
         if (!picture) picture_at = 0u;
         else if (!picture_at) picture_at = now;
         const uint64_t shown = picture ? now - picture_at : 0u;
         is.veil = !picture ? 255u : shown < UI_FADE_US ? (unsigned)(255u - 255u * shown / UI_FADE_US) : 0u;
         is.searching = w.searching;
 
-        if (was_binding && w.linked) bound_us = now;
-        was_binding = w.binding;
-        if (bound_us && (!w.linked || now - bound_us >= 5000000u)) bound_us = 0u;
-        is.bound = bound_us != 0u;
+        is.bind_s = w.bind_s;
+        is.bind_state = w.bind_state;
+        is.bound = w.bind_state == FPVOS_BIND_OK;
         is.peer = is.bound ? u->ap_peer : 0u;
 
         const int32_t *on = u->menu.want;
@@ -505,7 +541,7 @@ static void *ui_hud_worker(void *ctx) {
         };
         const fpvos_beep_in heard = {
             .recording = is.data.rec_s >= 0,
-            .binding = w.binding,
+            .binding = w.binding || (is.bound && !w.linked),
             .linked = w.linked,
             .air_batt = w.linked && !is.data.fc_stale ? is.data.batt_alert : 0,
             .goggles_pct = pct,
@@ -514,6 +550,9 @@ static void *ui_hud_worker(void *ctx) {
         const int due = fpvos_beep_step(&beeps, &allow, &heard, now, tones);
         if (tune && allow.startup && u->cfg.osd_link) fpvos_osd_link_beep(u->cfg.osd_link, FPVOS_TONE_STARTUP);
         tune = 0;
+        if (w.bind_state == FPVOS_BIND_FAILED && was_bind != FPVOS_BIND_FAILED && allow.pairing && u->cfg.osd_link)
+            fpvos_osd_link_beep(u->cfg.osd_link, FPVOS_TONE_FAIL);
+        was_bind = w.bind_state;
         for (int i = 0; i < due; i++)
             if (u->cfg.osd_link) fpvos_osd_link_beep(u->cfg.osd_link, tones[i]);
         if (fpvos_run_file(path, sizeof path, TG_FPVOS_REC_FAILED_FILE) == 0 && unlink(path) == 0) {
@@ -582,7 +621,7 @@ static void *ui_hud_worker(void *ctx) {
         memcpy(&hud_is, &is, sizeof hud_is);
         memset(&hud_is.menu, 0, sizeof hud_is.menu);
         memcpy(hud_is.menu.want, is.menu.want, sizeof hud_is.menu.want);
-        const int urgent = !drawn || is.dji != was.dji || is.data.menu != was.data.menu ||
+        const int urgent = !drawn || resized || is.dim != was.dim || is.dji != was.dji || is.data.menu != was.data.menu ||
                            is.data.menu_side != was.data.menu_side ||
                            memcmp(hud_is.menu.want, was.menu.want, sizeof was.menu.want);
         const int redraw = urgent || moving || (now - drawn_at >= frame_us && memcmp(&hud_is, &was, sizeof was));
@@ -601,7 +640,7 @@ static void *ui_hud_worker(void *ctx) {
             fpvos_hud_place(u->hud, (int)is.menu.want[FPVOS_SET_HUD_UP],
                             (int)is.menu.want[FPVOS_SET_HUD_INSET], (int)is.menu.want[FPVOS_SET_HUD_SCALE]);
             is.data.menu_only = !hud;
-            const int layered = !dji && !small && !is.veil;
+            const int layered = !dji && !shrunk && !is.veil && !is.dim;
             const int back = sc->front ^ 1;
             uint32_t *const draw = sc->fixed[back];
             fpvos_ink_clear(draw, &sc->ink[back]);
@@ -609,6 +648,8 @@ static void *ui_hud_worker(void *ctx) {
             if (!dji) move_us = fpvos_hud_draw(u->hud, draw, &is.data, theme, now);
             if (is.menu.want[FPVOS_SET_OSD] && w.linked)
                 fpvos_hud_osd(hud ? u->hud : NULL, u->hud, is.menu.want[FPVOS_SET_OSD], draw, &osd);
+            if (is.dim && !is.veil) fpvos_hud_dim(u->hud, draw, theme, is.dim, applying && !dji ? "Applying..." : "");
+            if ((applying || is.dim) && (!move_us || move_us > 33000)) move_us = 33000;
             if (is.veil && !dji) {
                 char number[16] = "";
                 if (is.searching) snprintf(number, sizeof number, "CH %d", is.searching);
@@ -616,12 +657,19 @@ static void *ui_hud_worker(void *ctx) {
                 const int ready = !is.binding && !is.searching && !is.linked;
                 const char *head = is.searching ? "Searching " : ready ? "HD " : "";
                 const char *tail = is.searching ? number : ready ? "Ready" : "";
-                if (is.binding || is.bound) head = "", tail = "";
+                if (is.binding || is.bind_state > FPVOS_BIND_RUNNING) head = "", tail = "";
                 fpvos_hud_backdrop(u->hud, draw, theme, is.veil, side, head, tail);
             }
             if (is.veil && is.veil < 255u && (!move_us || move_us > 33000)) move_us = 33000;
-            if ((is.binding || is.bound) && !dji) {
-                char sub[48] = "Push the bind button on the air unit";
+            const int unfound = is.bind_state == FPVOS_BIND_FAILED;
+            if ((is.binding || is.bound || unfound) && !dji) {
+                char head[24] = "BOUND", sub[80] = "Push the bind button on the air unit";
+                if (unfound) {
+                    snprintf(head, sizeof head, "NO AIR UNIT FOUND");
+                } else if (is.binding) {
+                    snprintf(head, sizeof head, "BINDING   %ds", is.bind_s);
+                    snprintf(sub, sizeof sub, "Push the bind button on the air unit  -  bind again to cancel");
+                }
                 if (!lock_us) lock_us = now;
                 if (!is.bound) locked_us = 0u;
                 else if (!locked_us) locked_us = now;
@@ -633,7 +681,7 @@ static void *ui_hud_worker(void *ctx) {
                 }
                 fpvos_hud_lock(u->hud, draw, theme, (float)(now - lock_us) / 1e6f,
                                locked_us ? (float)(now - locked_us) / 1e6f : -1.0f,
-                               is.bound ? "BOUND" : "BINDING", sub);
+                               head, sub);
                 if (!move_us || move_us > 33000) move_us = 33000;
             } else {
                 lock_us = locked_us = 0u;
@@ -659,7 +707,7 @@ static void *ui_hud_worker(void *ctx) {
 
         pthread_mutex_lock(&sc->mu);
         if (redraw) sc->front ^= 1;
-        const int still = is.menu.stage != FPVOS_MENU_CLOSED || dji || scale <= 0.0f || small ||
+        const int still = is.menu.stage != FPVOS_MENU_CLOSED || dji || scale <= 0.0f || shrunk || is.dim ||
                           !(sc->panels[sc->front].on[0] || sc->panels[sc->front].on[1]);
         sc->scale = scale;
         if (still) sc->ox = sc->oy = 0, memset(&sc->motion, 0, sizeof sc->motion);
@@ -673,8 +721,8 @@ static void *ui_hud_worker(void *ctx) {
             fpvos_ink_or(&dirty, &sc->composed.ink);
         }
         int gave;
-        if (small) {
-            fpvos_picture_shrink(small, px, FPVOS_HUD_W, FPVOS_HUD_H, pic_pct);
+        if (shrunk) {
+            fpvos_picture_shrink(small, px, FPVOS_HUD_W, FPVOS_HUD_H, picture_pct);
             gave = fpvos_video_overlay_show(u->vout, small);
             shown_small = 1;
         } else {
@@ -738,6 +786,9 @@ fpvos_ui *fpvos_ui_create(const fpvos_ui_config *cfg) {
     if (!u) return NULL;
     u->cfg = *cfg;
     u->channel = cfg->channel;
+    u->channel_mode = FPVOS_CH_FIXED;
+    u->bind_state = cfg->pairing ? FPVOS_BIND_RUNNING : FPVOS_BIND_IDLE;
+    u->picture_pct = cfg->picture_size > 0 ? cfg->picture_size : 100;
     u->fc_armed = -1;
     u->free_mb = -1;
     u->rec_arm_file = -1;
@@ -880,6 +931,10 @@ void fpvos_ui_update(fpvos_ui *u, const fpvos_ui_state *st, int tick_1hz) {
     pthread_mutex_lock(&u->menu_mu);
     const ar8030_osd_figures seen = ar8030_osd_read(&u->osd_screen);
     u->channel = st->channel;
+    u->channel_mode = st->channel_mode;
+    u->strips_failed = st->strips_failed;
+    u->bind_state = st->bind_state;
+    u->bind_s = st->bind_s;
     u->ap_peer = st->ap_peer;
     u->osd_screens = st->osd_screens;
     u->osd_bad_screens = st->osd_bad_screens;
@@ -997,6 +1052,7 @@ int fpvos_ui_poll_action(fpvos_ui *u, fpvos_ui_action *act) {
         u->cfg.picture_size = (int)u->menu.want[FPVOS_SET_PICTURE];
         pthread_mutex_unlock(&u->menu_mu);
         act->type = FPVOS_UI_ACT_RESTART;
+        act->channel = u->cfg.picture_size;
         return 1;
     }
     fpvos_menu_act ma;
@@ -1029,6 +1085,12 @@ int fpvos_ui_poll_action(fpvos_ui *u, fpvos_ui_action *act) {
         case FPVOS_ACT_MOVE:
             pthread_mutex_unlock(&u->menu_mu);
             act->type = FPVOS_UI_ACT_MOVE;
+            act->channel = ma.channel;
+            return 1;
+        case FPVOS_ACT_CH_MODE:
+            u->channel_mode = ma.channel;
+            pthread_mutex_unlock(&u->menu_mu);
+            act->type = FPVOS_UI_ACT_CH_MODE;
             act->channel = ma.channel;
             return 1;
         case FPVOS_ACT_SEND:
@@ -1065,6 +1127,60 @@ int fpvos_ui_searching(const fpvos_ui *u) {
 void fpvos_ui_set_searching(fpvos_ui *u, int ch_index) {
     if (!u) return;
     __atomic_store_n(&u->searching, ch_index > 0 ? fpvos_ch_number(ch_index) : 0, __ATOMIC_RELAXED);
+}
+
+int fpvos_ui_menu_closed(fpvos_ui *u) {
+    if (!u) return 1;
+    pthread_mutex_lock(&u->menu_mu);
+    const int closed = u->menu.stage == FPVOS_MENU_CLOSED;
+    pthread_mutex_unlock(&u->menu_mu);
+    return closed;
+}
+
+int fpvos_ui_picture_size(fpvos_ui *u) {
+    if (!u) return 100;
+    pthread_mutex_lock(&u->menu_mu);
+    const int pct = (int)u->menu.want[FPVOS_SET_PICTURE];
+    pthread_mutex_unlock(&u->menu_mu);
+    return pct >= 60 && pct <= 100 ? pct : 100;
+}
+
+void fpvos_ui_set_bind(fpvos_ui *u, int bind_state, int bind_s, uint8_t channel, int channel_mode, int strips_failed) {
+    if (!u) return;
+    pthread_mutex_lock(&u->menu_mu);
+    u->bind_state = bind_state;
+    u->bind_s = bind_s;
+    u->channel = channel;
+    u->channel_mode = channel_mode;
+    u->strips_failed = strips_failed;
+    pthread_mutex_unlock(&u->menu_mu);
+}
+
+void fpvos_ui_set_applying(fpvos_ui *u, int again, uint64_t again_us, uint32_t again_from, int picture_size) {
+    if (!u) return;
+    __atomic_store_n(&u->again_us, again_us, __ATOMIC_RELAXED);
+    __atomic_store_n(&u->again_from, again_from, __ATOMIC_RELAXED);
+    if (picture_size > 0) __atomic_store_n(&u->picture_pct, picture_size, __ATOMIC_RELAXED);
+    __atomic_store_n(&u->again, again, __ATOMIC_RELEASE);
+}
+
+void fpvos_ui_reset_link(fpvos_ui *u, uint8_t channel) {
+    if (!u) return;
+    pthread_mutex_lock(&u->menu_mu);
+    const int rec_s = u->hud_data.rec_s;
+    u->menu_linked = 0;
+    u->channel = channel;
+    memset(&u->menu_air, 0, sizeof u->menu_air);
+    u->menu_air.temp_c = AR8030_NO_TEMP;
+    u->menu_air.low_power = u->menu_air.camera_off = u->menu_air.low_setting = -1;
+    u->fc_armed = -1;
+    memset(&u->osd_screen, 0, sizeof u->osd_screen);
+    u->osd_seq++;
+    u->hud_data = fpvos_hud_none();
+    u->hud_data.channel = channel;
+    u->hud_data.width_mhz = 5;
+    u->hud_data.rec_s = rec_s;
+    pthread_mutex_unlock(&u->menu_mu);
 }
 
 void fpvos_ui_stop(fpvos_ui *u, int pair_failed) {

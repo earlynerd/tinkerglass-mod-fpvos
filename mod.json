@@ -115,6 +115,7 @@
           "service/fpvos_rx.c",
           "service/s2_loader.c",
           "service/video_out.c",
+          "service/video_dec.c",
           "service/fpvos_enlarge.c",
           "service/panel_out.c",
           "service/fpvos_reply.c",
@@ -137,7 +138,8 @@
         ],
         "libs": [
           "dl",
-          "m"
+          "m",
+          ":libz.a"
         ]
       }
     },

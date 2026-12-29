@@ -52,6 +52,10 @@ typedef struct {
     uint32_t            ap_peer;
     uint64_t            last_video_us;
     int                 width_default;
+    int                 channel_mode;   /* FPVOS_CH_FIXED / AUTO / HOP */
+    int                 strips_failed;  /* >0 if this strip count failed twice */
+    int                 bind_state;     /* FPVOS_BIND_* */
+    int                 bind_s;         /* remaining bind countdown seconds */
     uint64_t            osd_screens;
     uint64_t            osd_bad_screens;
     uint64_t            osd_bad_other;
@@ -61,10 +65,11 @@ enum {
     FPVOS_UI_ACT_NONE = 0,
     FPVOS_UI_ACT_SEND,    /* send air command (cmd, data, len) */
     FPVOS_UI_ACT_MOVE,    /* move air unit to channel (channel) */
-    FPVOS_UI_ACT_BIND,    /* toggle pairing (FPVOS_END_BIND) */
+    FPVOS_UI_ACT_CH_MODE, /* change channel mode: FPVOS_CH_FIXED / AUTO / HOP (channel) */
+    FPVOS_UI_ACT_BIND,    /* start or cancel bind window */
     FPVOS_UI_ACT_SEARCH,  /* Find Air Unit requested */
     FPVOS_UI_ACT_STOP,    /* BACK on closed menu -> stop session */
-    FPVOS_UI_ACT_RESTART  /* Picture Size changed -> restart with FPVOS_END_SETTING */
+    FPVOS_UI_ACT_RESTART  /* Picture Size changed (channel = 60..100) */
 };
 
 typedef struct {
@@ -109,6 +114,21 @@ int fpvos_ui_air_overrides(fpvos_ui *u);
 /* Nonzero if Find Air Unit was triggered while unlinked. */
 int fpvos_ui_searching(const fpvos_ui *u);
 void fpvos_ui_set_searching(fpvos_ui *u, int ch_index);
+
+/* Nonzero when the HUD menu is closed (safe to apply video/mode changes). */
+int fpvos_ui_menu_closed(fpvos_ui *u);
+
+/* Current Picture Size setting (60..100). */
+int fpvos_ui_picture_size(fpvos_ui *u);
+
+/* Update in-HUD bind countdown/state and channel/strips metadata (safe to call while unlinked). */
+void fpvos_ui_set_bind(fpvos_ui *u, int bind_state, int bind_s, uint8_t channel, int channel_mode, int strips_failed);
+
+/* Update seamless video-restart ("Applying...") state for the HUD dim overlay & live resize. */
+void fpvos_ui_set_applying(fpvos_ui *u, int again, uint64_t again_us, uint32_t again_from, int picture_size);
+
+/* Reset link-specific HUD/OSD state when relinking without closing the screen/menu/recorder. */
+void fpvos_ui_reset_link(fpvos_ui *u, uint8_t channel);
 
 /* Stop threads, emit pairing-failure tone if `pair_failed`, and free `u`. */
 void fpvos_ui_stop(fpvos_ui *u, int pair_failed);

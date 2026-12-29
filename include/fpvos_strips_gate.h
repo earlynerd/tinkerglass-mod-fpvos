@@ -25,6 +25,23 @@ typedef struct {
     uint64_t since_us; /* the first whole picture held back, 0: none */
 } fpvos_strips_gate;
 
+/* A number of strips is marked while it is on trial. A mark left behind may be a crash, or only the goggles switched off
+ * in that moment: it blocks the number after the second such try in a row. */
+#define FPVOS_STRIPS_TRIES 2
+
+/* The mark's text is "strips tries". mark: NULL, no file. Returns how many tries of this number did not end. An empty
+ * mark stands for any number, one without a count for one try. */
+static inline int fpvos_strips_tries(const char *mark, int strips) {
+    if (!mark) return 0;
+    int v[2] = { 0, 0 };
+    for (int i = 0; i < 2; i++) {
+        while (*mark == ' ') mark++;
+        for (; *mark >= '0' && *mark <= '9' && v[i] < 1000; mark++) v[i] = v[i] * 10 + (*mark - '0');
+    }
+    if (v[0] && v[0] != strips) return 0;
+    return v[1] ? v[1] : 1;
+}
+
 /* A whole picture has come. wanted: strips are chosen and the air unit is not known to be without them. */
 static inline int fpvos_gate_whole(fpvos_strips_gate *g, int wanted, uint64_t now_us) {
     if (g->kind == FPVOS_GATE_WHOLE) return FPVOS_GATE_FEED;

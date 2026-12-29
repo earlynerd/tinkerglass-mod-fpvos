@@ -11,6 +11,11 @@
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
 
 int main(void) {
+    CHECK(fpvos_strips_tries(NULL, 3) == 0);
+    CHECK(fpvos_strips_tries("3 1\n", 3) == 1 && fpvos_strips_tries("3 2\n", 3) == 2);
+    CHECK(fpvos_strips_tries("3 2\n", 2) == 0); /* another number */
+    CHECK(fpvos_strips_tries("3\n", 3) == 1 && fpvos_strips_tries("", 4) == 1); /* older marks block no longer */
+    CHECK(fpvos_strips_tries("3 1\n", 3) < FPVOS_STRIPS_TRIES);
     const uint64_t t = 1000000u, wait = FPVOS_GATE_WAIT_US, lost = FPVOS_GATE_LOST_US;
 
     /* strips off: whole pictures at once, and never strips after them */

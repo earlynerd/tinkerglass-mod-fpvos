@@ -11,6 +11,8 @@
 #include "fpvos_hud.h"
 #include "fpvos_channels.h"
 #include "fpvos_menu.h"
+
+#include "fpvos_bind.h"
 #include "fpvos_stats.h"
 #include "fpvos_region.h"
 #include "fpvos_rate.h"
@@ -81,6 +83,7 @@ static const setting_t SETTINGS[] = {
     { FPVOS_SET_STANDBY, "Auto Standby", "standby", CMD_STANDBY, 1, 0 },
     { FPVOS_SET_STRATEGY, "Video Strategy", "strategy", AR8030_CMD_STRATEGY, 1, 0 },
     { FPVOS_SET_CHANNEL, "Channel", "", 0, 0, 0 },
+    { FPVOS_SET_CHANNEL_MODE, "Channel Mode", "", 0, 0, 0 },
     { FPVOS_SET_BIND, "Bind", "", 0, 0, 0 },
     { FPVOS_SET_SEARCH, "Find Air Unit", "", 0, 0, 0 },
     { FPVOS_SET_RECORD, "Record", "", 0, 0, 0 },
@@ -273,6 +276,7 @@ static int32_t value_now(const fpvos_menu *m, const fpvos_menu_world *w, int id)
     case FPVOS_SET_STANDBY: return a->low_setting >= 0 ? a->low_setting : FPVOS_MENU_UNSET;
     case FPVOS_SET_STRATEGY: return rep ? a->strategy : FPVOS_MENU_UNSET;
     case FPVOS_SET_CHANNEL: return w->channel;
+    case FPVOS_SET_CHANNEL_MODE: return w->channel_mode;
     default: /* the encoder's settings are not reported */
         return m->want[id];
     }
@@ -374,7 +378,7 @@ void fpvos_menu_list(const fpvos_menu *m, const fpvos_menu_world *w, int id, fpv
     case FPVOS_SET_STRIPS: {
         static const char *const l[] = { "OFF", "2", "3", "4" };
         const int most = a->strips < 4 ? a->strips : 4;
-        for (int i = 0; i < most; i++) add(c, i + 1, l[i]);
+        for (int i = 0; i < most; i++) add(c, i + 1, w->strips_failed == i + 1 ? "FAILED, OFF" : l[i]);
         break;
     }
     case FPVOS_SET_MAX_EXP: {
@@ -460,6 +464,11 @@ void fpvos_menu_list(const fpvos_menu *m, const fpvos_menu_world *w, int id, fpv
             snprintf(t, sizeof t, "CH %d %u", fpvos_ch_number(w->channels[i]), w->mhz[i]);
             add(c, w->channels[i], t);
         }
+        break;
+    case FPVOS_SET_CHANNEL_MODE:
+        add(c, FPVOS_CH_FIXED, "FIXED");
+        add(c, FPVOS_CH_AUTO, "AUTO");
+        add(c, FPVOS_CH_HOP, "AUTO HOP");
         break;
     default: break;
     }
@@ -563,13 +572,20 @@ static void video_rows(const fpvos_menu *m, const fpvos_menu_world *w, fpvos_men
 static void radio_rows(const fpvos_menu *m, const fpvos_menu_world *w, fpvos_menu_row *out, int *n) {
     const ar8030_air_report *a = w->air;
     const char *power = !w->linked ? R_NO_LINK : a->power && a->have_info ? NULL : R_NO_REPORT;
+    /* Bind stays in sight while linked, greyed, saying how to get at it */
+    fpvos_menu_row *r = row_new(out, n, "Bind");
+    r->id = FPVOS_SET_BIND;
+    r->action = 1;
+    snprintf(r->value, sizeof r->value, "%s", w->binding ? "OK: CANCEL" : "OK: BIND");
+    static char left[48];
+    snprintf(left, sizeof left, "Binding: %d seconds remaining.", w->bind_s);
+    if (w->binding) r->reason = left;
+    else if (w->bind_state == FPVOS_BIND_FAILED) r->reason = "No air unit found. Press OK to retry.";
+    else if (w->bind_state == FPVOS_BIND_OK) r->reason = "Binding succeeded.";
+    if (!w->can_send) { r->disabled = 1; r->action = 0; r->reason = R_NO_TX; }
+    else if (w->linked) { r->disabled = 1; r->action = 0; if (!r->reason) r->reason = "Shut down the air unit first."; }
+    else if (w->bind_armed && !w->binding) { r->disabled = 1; r->action = 0; r->reason = R_ARMED; }
     if (!w->linked) {
-        fpvos_menu_row *r = row_new(out, n, "Bind");
-        r->id = FPVOS_SET_BIND;
-        r->action = 1;
-        snprintf(r->value, sizeof r->value, "%s", w->binding ? "PAIRING" : "OK: BIND");
-        if (!w->can_send) { r->disabled = 1; r->action = 0; r->reason = R_NO_TX; }
-        else if (w->bind_armed && !w->binding) { r->disabled = 1; r->action = 0; r->reason = R_ARMED; }
         /* listening only, so also with transmit off; pairing has a channel of its own */
         r = row_new(out, n, "Find Air Unit");
         r->id = FPVOS_SET_SEARCH;
@@ -579,7 +595,7 @@ static void radio_rows(const fpvos_menu *m, const fpvos_menu_world *w, fpvos_men
         else snprintf(r->value, sizeof r->value, "OK: SEARCH");
     }
     control(m, w, out, n, FPVOS_SET_CHANNEL, !w->linked ? R_NO_LINK : !w->can_send ? R_NO_TX : w->armed ? R_ARMED : NULL);
-    LATER("Channel Hop");
+    control(m, w, out, n, FPVOS_SET_CHANNEL_MODE, w->armed ? R_ARMED : NULL);
     control(m, w, out, n, FPVOS_SET_PWR_MODE, power);
     control(m, w, out, n, FPVOS_SET_PWR, power);
     control(m, w, out, n, FPVOS_SET_MAX_MCS, NULL);
@@ -807,9 +823,10 @@ static const char *help_of(const char *name) {
         { "Sharpness", "Edge enhancement. High values show noise." },
         { "3D DNR", "Noise reduction over several pictures. High values smear movement." },
         { "Focus Mode", "How the camera focuses." },
-        { "Bind", "Pairs with an air unit. Put it in binding mode first." },
+        { "Bind", "Pairs these goggles with an air unit. Put it in pairing mode first: hold its bind button until the LED turns red." },
         { "Find Air Unit", "Listens on each channel for the paired air unit." },
         { "Channel", "Moves the air unit and the goggles to another channel." },
+        { "Channel Mode", "AUTO: a quiet channel when linking. AUTO HOP: the air unit chooses." },
         { "TX Power Mode", "FIXED stays at the level. The goggles do not steer AUTO yet." },
         { "Video Strategy", "RACE keeps delay low. WING gives video more of the link: sharper, less margin when weak." },
         { "Max MCS", "The fastest modulation to ask for. Lower holds further and carries less." },
@@ -944,7 +961,12 @@ static void choose(fpvos_menu *m, const fpvos_menu_world *w, int id, int32_t val
         break;
     case FPVOS_SET_CHANNEL: {
         const fpvos_menu_act a = { .type = FPVOS_ACT_MOVE, .channel = value };
-        if (value != w->channel) act(m, &a);
+        if (value != w->channel || w->channel_mode != FPVOS_CH_FIXED) act(m, &a); /* this channel, and no more AUTO */
+        break;
+    }
+    case FPVOS_SET_CHANNEL_MODE: {
+        const fpvos_menu_act a = { .type = FPVOS_ACT_CH_MODE, .channel = value };
+        if (value != w->channel_mode) act(m, &a);
         break;
     }
     default: break;

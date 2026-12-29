@@ -10,6 +10,10 @@
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
+#include <zlib.h>
+#undef near /* Android's zconf.h has them as empty words from the 16 bit days */
+#undef far
+
 #include "fpvos_hud.h"
 #include "fpvos_region.h"
 #include "fpvos_layout.h"
@@ -106,22 +110,32 @@ const char *fpvos_hud_theme_name(int theme) {
 static unsigned le16(const uint8_t *p) { return p[0] | (unsigned)p[1] << 8; }
 static uint32_t le32(const uint8_t *p) { return le16(p) | (uint32_t)le16(p + 2) << 16; }
 
+/* An asset, gzip-compressed or not: all of it, or NULL (not there, cut short, or more than `max`) */
+static uint8_t *load_asset(const char *path, size_t max, size_t *size) {
+    gzFile f = gzopen(path, "rb");
+    if (!f) return NULL;
+    uint8_t *p = malloc(max + 1u);
+    const int n = p ? gzread(f, p, (unsigned)(max + 1u)) : -1;
+    if (gzclose(f) != Z_OK || n <= 0 || (size_t)n > max) {
+        free(p);
+        return NULL;
+    }
+    uint8_t *fit = realloc(p, (size_t)n);
+    *size = (size_t)n;
+    return fit ? fit : p;
+}
+
 static int load_font(font_t *f, const char *dir, const char *name) {
     char path[512];
     snprintf(path, sizeof path, "%s/hud_%s.tgf", dir, name);
-    FILE *fp = fopen(path, "rb");
-    if (!fp) return -1;
-    long n = fseek(fp, 0, SEEK_END) ? -1 : ftell(fp);
-    if (n >= 16 && n <= (4 << 20) && !fseek(fp, 0, SEEK_SET) && (f->blob = malloc((size_t)n)) != NULL &&
-        fread(f->blob, 1, (size_t)n, fp) == (size_t)n && !memcmp(f->blob, "TGF1", 4) &&
-        le16(f->blob + 10) <= (size_t)(n - 16) / 20) {
-        f->size = (size_t)n;
+    size_t n = 0;
+    f->blob = load_asset(path, 4u << 20, &n);
+    if (f->blob && n >= 16u && !memcmp(f->blob, "TGF1", 4) && le16(f->blob + 10) <= (n - 16u) / 20u) {
+        f->size = n;
         f->ascent = (int)le16(f->blob + 8);
         f->count = (int)le16(f->blob + 10);
-        fclose(fp);
         return 0;
     }
-    fclose(fp);
     return -1;
 }
 
@@ -131,16 +145,10 @@ static int load_font(font_t *f, const char *dir, const char *name) {
 static void load_osd(fpvos_hud *h, const char *dir) {
     char path[512];
     snprintf(path, sizeof path, "%s/osd_fpvos.bin", dir);
-    FILE *fp = fopen(path, "rb");
-    if (!fp) return;
-    const long n = fseek(fp, 0, SEEK_END) ? -1 : ftell(fp);
-    if (n >= OSD_HEAD && n <= (4 << 20) && !fseek(fp, 0, SEEK_SET) && (h->osd = malloc((size_t)n)) != NULL) {
-        if (fread(h->osd, 1, (size_t)n, fp) == (size_t)n && !memcmp(h->osd, "FOSD", 4) && le32(h->osd + 4) == 54u)
-            h->osd_size = (size_t)n;
-        else
-            free(h->osd), h->osd = NULL;
-    }
-    fclose(fp);
+    size_t n = 0;
+    h->osd = load_asset(path, 4u << 20, &n);
+    if (h->osd && n >= OSD_HEAD && !memcmp(h->osd, "FOSD", 4) && le32(h->osd + 4) == 54u) h->osd_size = n;
+    else free(h->osd), h->osd = NULL;
 }
 
 /* The idle screen's picture and wordmark, fpvOS's (tools/hud/bake_bg.py) */
@@ -148,23 +156,23 @@ static void load_osd(fpvos_hud *h, const char *dir) {
 #define BG_SIZE (BG_HEAD + FPVOS_HUD_W * FPVOS_HUD_H)
 
 static void load_bg(fpvos_hud *h, const char *dir) {
-    uint8_t dim[4];
     char path[512];
     snprintf(path, sizeof path, "%s/idle_bg.bin", dir);
-    FILE *fp = fopen(path, "rb");
-    if (!fp) return;
-    if ((h->bg = malloc(BG_SIZE)) != NULL &&
-        (fread(h->bg, 1, BG_SIZE, fp) != BG_SIZE || memcmp(h->bg, "FPBG", 4) || le16(h->bg + 4) != FPVOS_HUD_W || le16(h->bg + 6) != FPVOS_HUD_H))
+    size_t n = 0;
+    h->bg = load_asset(path, 4u << 20, &n);
+    if (!h->bg || n < BG_SIZE || memcmp(h->bg, "FPBG", 4) || le16(h->bg + 4) != FPVOS_HUD_W || le16(h->bg + 6) != FPVOS_HUD_H) {
         free(h->bg), h->bg = NULL;
-    /* the wordmark: its size, then "fpv" and "OS", each a mask of the whole word's size */
-    if (h->bg && fread(dim, 1, 4, fp) == 4) {
-        const int w = le16(dim), t = le16(dim + 2);
-        if (w > 0 && w <= FPVOS_HUD_W / 2 && t > 0 && t <= FPVOS_HUD_H / 4 && (h->title = malloc(2u * (size_t)w * (size_t)t)) != NULL) {
-            if (fread(h->title, 1, 2u * (size_t)w * (size_t)t, fp) == 2u * (size_t)w * (size_t)t) h->title_w = w, h->title_h = t;
-            else free(h->title), h->title = NULL;
-        }
+        return;
     }
-    fclose(fp);
+    /* the wordmark: its size, then "fpv" and "OS", each a mask of the whole word's size */
+    if (n < BG_SIZE + 4u) return;
+    const uint8_t *dim = h->bg + BG_SIZE;
+    const int w = le16(dim), th = le16(dim + 2);
+    if (w <= 0 || w > FPVOS_HUD_W / 2 || th <= 0 || th > FPVOS_HUD_H / 4) return;
+    const size_t both = 2u * (size_t)w * (size_t)th;
+    if (n - BG_SIZE - 4u < both || (h->title = malloc(both)) == NULL) return;
+    memcpy(h->title, dim + 4, both);
+    h->title_w = w, h->title_h = th;
 }
 
 static void make_map(fpvos_hud *h);
@@ -1809,6 +1817,23 @@ static float off_segment(float x, float y, float ax, float ay, float bx, float b
     return sqrtf(ex * ex + ey * ey);
 }
 
+/* A dark film under what `px` holds, over the picture, and a word in the middle */
+void fpvos_hud_dim(const fpvos_hud *h, uint32_t *px, int theme, unsigned alpha, const char *word) {
+    const theme_t *t = &THEMES[theme >= 0 && theme < FPVOS_HUD_THEMES ? theme : 0];
+    const font_t *f = &h->font[F_MID];
+    if (word && *word) text((surf_t){ px, FPVOS_HUD_W, FPVOS_HUD_H, 0u }, f, (FPVOS_HUD_W - text_width(f, word)) / 2, FPVOS_HUD_H * 46 / 100, word, t->text);
+    if (alpha > 255u) alpha = 255u;
+    for (int i = 0; i < FPVOS_HUD_W * FPVOS_HUD_H; i++) {
+        const uint32_t p = px[i];
+        const unsigned a = p >> 24;
+        if (!a) px[i] = alpha << 24;
+        else if (a < 255u) {
+            const unsigned all = a + (255u - a) * alpha / 255u; /* straight alpha: the colour keeps its share of it */
+            px[i] = all << 24 | (p >> 16 & 255u) * a / all << 16 | (p >> 8 & 255u) * a / all << 8 | (p & 255u) * a / all;
+        }
+    }
+}
+
 /* an X of four strokes around a dot, white with a dark rim */
 void fpvos_hud_crosshair(uint32_t *px) {
     const float cx = FPVOS_HUD_W / 2.0f, cy = FPVOS_HUD_H / 2.0f;
@@ -2069,7 +2094,7 @@ void fpvos_hud_menu(fpvos_hud *h, uint32_t *px, const fpvos_menu *m, const fpvos
     rect(s, x + 24, foot + 18, PANEL_W - 48, 2, t->quiet, 110);
     int base = foot + 56;
     if (rows[sel].help) base = wrapped(s, fs, x + 24, base, PANEL_W - 48, 3, rows[sel].help, t->quiet);
-    if (rows[sel].disabled && rows[sel].reason) {
+    if (rows[sel].reason) {
         wrapped(s, fs, x + 24, base, PANEL_W - 48, 2, rows[sel].reason, t->warn);
     } else if (editing && !fpvos_menu_live(rows[sel].id) && c.current >= 0 && m->choice != c.current) {
         char note[80];

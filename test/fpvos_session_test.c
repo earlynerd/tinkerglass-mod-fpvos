@@ -135,11 +135,14 @@ static void settings_more(int fd) {
         put(own, v[i].text);
         assert(fpvos_setting_video(&m) == v[i].chosen && m.width == v[i].w && m.height == v[i].h && m.fps == v[i].fps);
     }
-    /* a try with strips: the note stays until it went well or another number is chosen */
+    /* a try with strips: two unfinished tries before a number is blocked, cleared when it went well or another number is chosen */
+    assert(!fpvos_strips_tried(2));
+    fpvos_strips_try(2);
     assert(!fpvos_strips_tried(2));
     fpvos_strips_try(2);
     assert(fpvos_strips_tried(2) && fpvos_strips_tried(2) && !fpvos_strips_tried(1) && !fpvos_strips_tried(2));
-    fpvos_strips_try(3);
+    fpvos_strips_try(-3);
+    assert(fpvos_strips_tried(3));
     fpvos_strips_try(0);
     assert(!fpvos_strips_tried(3));
     unlink(own);

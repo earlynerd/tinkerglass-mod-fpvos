@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "fpvos_bind.h"
 #include "fpvos_menu.h"
 #include "fpvos_region.h"
 
@@ -117,6 +118,9 @@ static void test_unlinked(void) {
     w.can_send = 0;
     assert(find(FPVOS_TAB_RADIO, "Bind")->disabled);
     assert(find(FPVOS_TAB_RADIO, "Find Air Unit")->action); /* it only listens */
+    w.can_send = 1, w.linked = 1; /* linked: Bind is there, greyed, and says why */
+    const fpvos_menu_row *r = find(FPVOS_TAB_RADIO, "Bind");
+    assert(r->disabled && !r->action && !strcmp(r->reason, "Shut down the air unit first."));
 }
 
 static void test_rows(void) {
@@ -470,7 +474,15 @@ static void test_bind_armed(void) {
     w.bind_armed = 1;
     assert(find(FPVOS_TAB_RADIO, "Bind")->disabled && !strcmp(find(FPVOS_TAB_RADIO, "Bind")->reason, "Disarm first."));
     w.binding = 1; /* an open window can still be closed */
-    assert(!find(FPVOS_TAB_RADIO, "Bind")->disabled);
+    w.bind_s = 87;
+    const fpvos_menu_row *r = find(FPVOS_TAB_RADIO, "Bind");
+    assert(!r->disabled && r->action && !strcmp(r->value, "OK: CANCEL") && !strcmp(r->reason, "Binding: 87 seconds remaining."));
+    w.binding = w.bind_armed = 0;
+    w.bind_state = FPVOS_BIND_FAILED;
+    r = find(FPVOS_TAB_RADIO, "Bind");
+    assert(r->action && !strcmp(r->value, "OK: BIND") && !strcmp(r->reason, "No air unit found. Press OK to retry."));
+    w.bind_state = FPVOS_BIND_IDLE;
+    assert(!find(FPVOS_TAB_RADIO, "Bind")->reason);
 }
 
 /* each air unit's board, and what it offers for TX Power */

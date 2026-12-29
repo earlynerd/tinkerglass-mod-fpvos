@@ -40,6 +40,7 @@
 #include "s2_loader.h"
 #include "tg_contract.h"
 #include "tg_fpvos_contract.h"
+#include "video_dec.h"
 #include "video_out.h"
 #include "panel_out.h"
 
@@ -111,7 +112,7 @@ static int cmd_replay(int argc, char **argv) {
     }
     fclose(f);
 
-    fpvos_video_out *vout = fpvos_video_open(FPVOS_CODEC_HEVC, w, h, 1, 1);
+    fpvos_video_out *vout = fpvos_video_open(FPVOS_CODEC_HEVC, w, h, 1);
     if (!vout) {
         free(data);
         fprintf(stderr, "fpvos_view: VC8000D / VIDEO0 unavailable\n");
@@ -351,6 +352,7 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "self-test")) return cmd_self_test();
     if (!strcmp(cmd, "session")) return cmd_session(argc, argv);
     if (!strcmp(cmd, "replay")) return cmd_replay(argc, argv);
+    if (!strcmp(cmd, "decoder")) return argc > 3 ? video_dec_main(atoi(argv[2]), atoi(argv[3])) : 1;
     if (!strcmp(cmd, "panel-guard")) return panel_out_guard_main(fpvos_video_panel_reset);
     if (!strcmp(cmd, "osd-test")) return cmd_osd_test(argc, argv);
 

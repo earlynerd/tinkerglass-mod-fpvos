@@ -204,6 +204,8 @@ enum { FPVOS_OSD_OFF, FPVOS_OSD_HD, FPVOS_OSD_HD_SMALL, FPVOS_OSD_CLASSIC, FPVOS
  * `px` holds. With `h`, the HUD that was just drawn into `px`: a word of the OSD that would fall on one of its panels is
  * left out. NULL when the HUD is not on the screen. One thread only. */
 void        fpvos_hud_osd(const fpvos_hud *h, const fpvos_hud *fonts, int style, uint32_t *px, const ar8030_osd_screen *o);
+/* A dark film (alpha 0..255) over the picture and under what `px` holds, and a word in the middle: the video starts anew. */
+void        fpvos_hud_dim(const fpvos_hud *h, uint32_t *px, int theme, unsigned alpha, const char *word);
 /* An X around a dot at the middle of the picture, on top of what `px` holds; with or without the HUD. */
 void        fpvos_hud_crosshair(uint32_t *px);
 /* What the panels' spots show: the text of fpvOS's settings file (include/fpvos_layout.h), over the default. */

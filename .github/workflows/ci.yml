@@ -164,9 +164,13 @@ jobs:
           /tmp/fpvos_layout_test
           cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_picture_test.c -o /tmp/fpvos_picture_test
           /tmp/fpvos_picture_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_apply_test.c -o /tmp/fpvos_apply_test
+          /tmp/fpvos_apply_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_bind_test.c -o /tmp/fpvos_bind_test
+          /tmp/fpvos_bind_test
           cc -std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -Iinclude -Igen \
             service/fpvos_hud.c service/fpvos_menu.c service/ar8030_osd.c service/fpvos_region.c service/fpvos_region_data.c \
-            test/fpvos_layers_test.c -lm -o /tmp/fpvos_layers_test
+            test/fpvos_layers_test.c -lm -lz -o /tmp/fpvos_layers_test
           /tmp/fpvos_layers_test
   build:
     if: github.ref_type != 'tag'
