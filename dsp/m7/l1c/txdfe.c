@@ -16,6 +16,7 @@
  */
 #include "s2_cm7.h"
 #include "../../../include/fpvos_l1c_lite.h"
+#include "../../../include/fpvos_thermal.h"
 
 #define TXDFETOP_MMIO       0x52080000u
 /* "TXDFE2" and "AFE_TX2" name the lane this goggles transmits on: lane 2 on the Goggles 3, lane 0 on the N3 (contract). The
@@ -95,8 +96,7 @@ static struct fpvos_tx_cal         g_tx_cal[2]; /* [0]=lane 2 (Ch0), [1]=lane 3 
 static struct fpvos_tx_duty        g_tx_duty;
 static uint32_t                    g_tx_duty_rejects;
 static uint32_t                    g_tx_thermal_ms;
-static uint32_t                    g_tx_seq[3];
-static uint8_t                     g_tx_stale[3];
+static struct fpvos_therm_watch    g_tx_therm_watch;
 static uint8_t                     g_tx_lpf_cap;
 static uint8_t                     g_tx_lb_fem_b1;
 static uint32_t                    g_tx_lpf_mult;
@@ -113,17 +113,8 @@ static void tx_read_temps(int check_stale)
     int16_t pa0 = (int16_t)(int32_t)S2_REG32(FPVOS_L1C_TEMP_LOCAL + 0x10u);
     int16_t pa1 = (int16_t)(int32_t)S2_REG32(FPVOS_L1C_TEMP_LOCAL + 0x14u);
     int16_t die = (int16_t)(int32_t)S2_REG32(FPVOS_L1C_TEMP_LOCAL + 0x18u);
-    int ok = (magic == FPVOS_L1C_TEMP_MAGIC);
-    for (uint32_t i = 0u; i < 3u; i++) {
-        if (seq[i] == 0u) {
-            ok = 0;
-        } else if (seq[i] != g_tx_seq[i]) {
-            g_tx_seq[i]   = seq[i];
-            g_tx_stale[i] = 0u;
-        } else if (check_stale && ++g_tx_stale[i] >= 10u) {
-            ok = 0; /* >1.0 s without fresh HW conversion on sensor i: fail closed */
-        }
-    }
+    int ok = fpvos_therm_watch_update(&g_tx_therm_watch, magic == FPVOS_L1C_TEMP_MAGIC,
+                                      seq, check_stale);
     if (!ok) pa0 = 0, pa1 = 0, die = 0;
     fpvos_tx_temps_eval(pa0, pa1, die, &g_tx_temps);
     g_tx_hot = fpvos_tx_temps_hold(&g_tx_temps, g_tx_hot);

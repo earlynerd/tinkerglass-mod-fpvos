@@ -443,7 +443,7 @@ static void solve_n3_tx_pwr(void)
     g_tx_hot = 0u;
     g_tx_held = 0u;
     g_tx_thermal_ms = 0u;
-    for (int i = 0; i < 3; i++) { g_tx_seq[i] = 0u; g_tx_stale[i] = 0u; }
+    memset(&g_tx_therm_watch, 0, sizeof(g_tx_therm_watch));
     g_tx_duty_rejects = 0u;
     fpvos_tx_duty_reset(&g_tx_duty);
     CHECK(tx_pwr_init(FPVOS_TX_REGION_CE, 25, &tlm) == FPVOS_L1C_OK);

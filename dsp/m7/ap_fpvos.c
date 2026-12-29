@@ -75,6 +75,8 @@
 #define L1C_TEMP            ((volatile struct fpvos_l1c_temp *)(uintptr_t)FPVOS_L1C_TEMP_GLOBAL)
 #define SARADC_PCLK_HZ      104000000u
 #define SARADC_POLL_MS      50u
+#define SARADC_EOC_EXT      (1u << 24)  /* +0x50 bit 24: external scan conversion done */
+#define SARADC_EOC_TSEN     0x000f0000u /* +0x50 bits [19:16]: TSEN0..3 (ch 12..15) HW EOC */
 
 #define IPC_POOL_BASE       ((uint32_t)TG_S2DSP_IPC_POOL_BASE)
 #define IPC_POOL_LIMIT      (IPC_POOL_BASE + 0x30000u)
@@ -180,74 +182,62 @@ struct __attribute__((packed)) fpvs_rsp {
 static struct s2_dwc3_dev g_usb;
 static uint32_t g_cyc_per_ms;
 static uint32_t g_ms_last_cyc, g_ms_rem_cyc, g_ms_now;
-static uint32_t g_thermal_ok, g_thermal_ms, g_thermal_phase;
+static uint32_t g_thermal_ok, g_thermal_ms;
 static uint32_t g_thermal_pa0_seq, g_thermal_pa1_seq, g_thermal_die_seq;
 static uint8_t  g_scratch[MAX_SHM_XFER];
 
 static uint32_t ap_now_ms(void);
 
-static void ap_thermal_kick_ext(void) {
-    REG32(SARADC_BASE + 0xd4u) |= 1u;
-    REG32(SARADC_BASE + 0x54u) = (1u << 24);
-    REG32(SARADC_BASE + 0x44u) |= 0x0fffu;
-    REG32(SARADC_BASE + 0x48u) |= (1u << 24) | 0x0fffu;
-    REG32(SARADC_BASE + 0xd4u) &= ~2u;
-    REG32(SARADC_BASE + 0xd8u) &= ~2u;
-    REG32(SARADC_BASE + 0xdcu) |= 0x05u;
-}
-
-static void ap_thermal_kick_tsen(void) {
-    REG32(SARADC_BASE + 0xd4u) &= ~1u;
-    REG32(SARADC_BASE + 0x84u) |= 0x1fu;
-    REG32(SARADC_BASE + 0xdcu) |= 0x02u;
-}
-
-static void ap_thermal_publish_tsen(void) {
-    volatile struct fpvos_l1c_temp *tp = L1C_TEMP;
-    uint16_t tsen[FPVOS_SARADC_TSEN_COUNT];
-    for (uint32_t i = 0u; i < FPVOS_SARADC_TSEN_COUNT; i++) {
-        tsen[i] = (uint16_t)(S2_REG16(SARADC_BASE + 0x88u + 2u * i) & 0x3ffu);
-        if (i < 4u) tp->tsen_raw[i] = tsen[i];
-    }
-    int16_t die_d10 = fpvos_tsen_avg_d10(tsen);
-    tp->soc_die_d10 = (int32_t)die_d10;
-    if (die_d10 != (int16_t)FPVOS_THERM_FAULT_DIE_D10) {
-        if (++g_thermal_die_seq == 0u) g_thermal_die_seq = 1u;
-    }
-    tp->magic = FPVOS_L1C_TEMP_MAGIC;
-    cm7_dsb();
-    tp->die_seq = g_thermal_die_seq;
-    cm7_dsb();
-}
-
-static void ap_thermal_publish_ext(void) {
+/* Publish completed SARADC readings into the L1C DTCM thermal mailbox.
+ * Each sensor's sequence counter advances ONLY after its hardware EOC bits in +0x50 assert
+ * (bits [19:16] for TSEN0..3; bit 24 for external scan ch 0..11), then W1C-clears +0x54 so
+ * a stopped ADC or stopped TSEN sequencer cannot keep bumping sequence counters. */
+static void ap_thermal_publish(void) {
     volatile struct fpvos_l1c_temp *tp = L1C_TEMP;
     uint32_t st = REG32(SARADC_BASE + 0x50u);
-    tp->saradc_stat = (st & 0xffffu) | ((REG32(SARADC_BASE + 0x44u) & 0x0fffu) << 16) |
-                      ((st & (1u << 24)) ? (1u << 28) : 0u);
-    if ((st & (1u << 24)) == 0u) return;
-    uint16_t raw[12];
-    for (uint32_t ch = 0u; ch < 12u; ch++) {
-        raw[ch] = (uint16_t)(S2_REG16(SARADC_BASE + 0x58u + 2u * ch) & 0x3ffu);
-        tp->adc_raw[ch] = raw[ch];
+    tp->saradc_stat = st;
+
+    if ((st & SARADC_EOC_TSEN) == SARADC_EOC_TSEN) {
+        uint16_t tsen[FPVOS_SARADC_TSEN_COUNT];
+        for (uint32_t i = 0u; i < FPVOS_SARADC_TSEN_COUNT; i++) {
+            tsen[i] = (uint16_t)(S2_REG16(SARADC_BASE + 0x88u + 2u * i) & 0x3ffu);
+            if (i < 4u) tp->tsen_raw[i] = tsen[i];
+        }
+        REG32(SARADC_BASE + 0x54u) = SARADC_EOC_TSEN;
+        int16_t die_d10 = fpvos_tsen_avg_d10(tsen);
+        tp->soc_die_d10 = (int32_t)die_d10;
+        if (die_d10 != (int16_t)FPVOS_THERM_FAULT_DIE_D10) {
+            if (++g_thermal_die_seq == 0u) g_thermal_die_seq = 1u;
+        }
+        tp->magic = FPVOS_L1C_TEMP_MAGIC;
+        cm7_dsb();
+        tp->die_seq = g_thermal_die_seq;
+        cm7_dsb();
     }
-    REG32(SARADC_BASE + 0x54u) = (1u << 24);
-    tp->pa_ch0_c = (int32_t)fpvos_ntc_raw_to_c(raw[FPVOS_SARADC_CH_PA0]);
-    tp->pa_ch1_c = (int32_t)fpvos_ntc_raw_to_c(raw[FPVOS_SARADC_CH_PA1]);
-    if (++g_thermal_pa0_seq == 0u) g_thermal_pa0_seq = 1u;
-    if (++g_thermal_pa1_seq == 0u) g_thermal_pa1_seq = 1u;
-    tp->magic = FPVOS_L1C_TEMP_MAGIC;
-    cm7_dsb();
-    tp->pa0_seq = g_thermal_pa0_seq;
-    tp->pa1_seq = g_thermal_pa1_seq;
-    cm7_dsb();
+
+    if ((st & SARADC_EOC_EXT) != 0u) {
+        uint16_t raw[12];
+        for (uint32_t ch = 0u; ch < 12u; ch++) {
+            raw[ch] = (uint16_t)(S2_REG16(SARADC_BASE + 0x58u + 2u * ch) & 0x3ffu);
+            tp->adc_raw[ch] = raw[ch];
+        }
+        REG32(SARADC_BASE + 0x54u) = SARADC_EOC_EXT;
+        tp->pa_ch0_c = (int32_t)fpvos_ntc_raw_to_c(raw[FPVOS_SARADC_CH_PA0]);
+        tp->pa_ch1_c = (int32_t)fpvos_ntc_raw_to_c(raw[FPVOS_SARADC_CH_PA1]);
+        if (++g_thermal_pa0_seq == 0u) g_thermal_pa0_seq = 1u;
+        if (++g_thermal_pa1_seq == 0u) g_thermal_pa1_seq = 1u;
+        tp->magic = FPVOS_L1C_TEMP_MAGIC;
+        cm7_dsb();
+        tp->pa0_seq = g_thermal_pa0_seq;
+        tp->pa1_seq = g_thermal_pa1_seq;
+        cm7_dsb();
+    }
 }
 
 /* Initialize Sparrow2 SARADC before USB bring-up and publish live readings into the L1C DTCM
  * thermal mailbox (0x712001c0). Runs strictly before s2_dwc3_init. */
 static void ap_thermal_init(void) {
-    g_thermal_ok    = 0u;
-    g_thermal_phase = 0u;
+    g_thermal_ok = 0u;
     g_thermal_pa0_seq = g_thermal_pa1_seq = g_thermal_die_seq = 0u;
     /* Clear L1C thermal mailbox first so any SARADC init fault fails closed in L1C. */
     volatile uint32_t *tw = (volatile uint32_t *)(uintptr_t)FPVOS_L1C_TEMP_GLOBAL;
@@ -288,53 +278,47 @@ static void ap_thermal_init(void) {
     cm7_delay_cycles(cpm / 5u); /* ~200 us analog settle */
 
     /* One-shot calibration conversion. */
-    REG32(SARADC_BASE + 0x48u) |= (1u << 24);
+    REG32(SARADC_BASE + 0x48u) |= SARADC_EOC_EXT;
     REG32(SARADC_BASE + 0xd4u) |= 0x08u;
     REG32(SARADC_BASE + 0xdcu) |= 0x01u;
     t0 = cm7_cycles();
-    while ((REG32(SARADC_BASE + 0x50u) & (1u << 24)) == 0u) {
+    while ((REG32(SARADC_BASE + 0x50u) & SARADC_EOC_EXT) == 0u) {
         if ((uint32_t)(cm7_cycles() - t0) >= 20u * cpm) return;
     }
-    REG32(SARADC_BASE + 0x54u) |= (1u << 24);
+    REG32(SARADC_BASE + 0x54u) = SARADC_EOC_EXT;
     REG32(SARADC_BASE + 0xdcu) |= 0x02u;
 
-    /* Switch to 600 kHz runtime clock. Start in TSEN mode (+0xd4 bit 0 clear) for 5 ms
-     * so all 5 internal TSEN channels finish a full sweep, then run one external scan (+0xd4 bit 0 set). */
+    /* Switch to 600 kHz runtime clock. Keep +0xd4 = 0 so both continuous internal TSEN
+     * (ch 12..16) and triggered external scans (ch 0..11) convert concurrently. */
     REG32(SARADC_BASE + 0xd0u) = 0x41000u | ((SARADC_PCLK_HZ / 600000u) - 1u);
-    ap_thermal_kick_tsen();
-    cm7_delay_cycles(5u * cpm);
-    ap_thermal_publish_tsen();
+    REG32(SARADC_BASE + 0x44u) = 0x0fffu;
+    REG32(SARADC_BASE + 0x84u) = 0x02ff001fu;
+    REG32(SARADC_BASE + 0x48u) = SARADC_EOC_EXT | SARADC_EOC_TSEN;
+    REG32(SARADC_BASE + 0x54u) = SARADC_EOC_EXT | SARADC_EOC_TSEN;
+    REG32(SARADC_BASE + 0xdcu) |= 0x07u;
 
-    ap_thermal_kick_ext();
+    const uint32_t want = SARADC_EOC_EXT | SARADC_EOC_TSEN;
     t0 = cm7_cycles();
-    while ((uint32_t)(cm7_cycles() - t0) < 10u * cpm) {
-        if ((REG32(SARADC_BASE + 0x50u) & (1u << 24)) != 0u) break;
+    while ((uint32_t)(cm7_cycles() - t0) < 30u * cpm) {
+        if ((REG32(SARADC_BASE + 0x50u) & want) == want) break;
         cm7_nop();
     }
-    ap_thermal_publish_ext();
+    ap_thermal_publish();
+    REG32(SARADC_BASE + 0xdcu) |= 0x05u;
 
-    /* Return to TSEN mode for the first 25 ms runtime phase. */
-    ap_thermal_kick_tsen();
-    g_thermal_phase = 0u;
-    g_thermal_ms    = ap_now_ms();
-    g_thermal_ok    = 1u;
+    g_thermal_ms = ap_now_ms();
+    g_thermal_ok = 1u;
 }
 
-/* Non-blocking 2-phase 20 Hz poll (alternates TSEN and external ch 0..11 every 25 ms). */
+/* Non-blocking 20 Hz poll: publishes completed TSEN & external conversions and triggers
+ * the next external scan while TSEN continues sweeping in hardware. */
 static void ap_thermal_poll(void) {
     if (!g_thermal_ok) return;
     uint32_t now = ap_now_ms();
-    if ((uint32_t)(now - g_thermal_ms) < (SARADC_POLL_MS / 2u)) return;
+    if ((uint32_t)(now - g_thermal_ms) < SARADC_POLL_MS) return;
     g_thermal_ms = now;
-    if (g_thermal_phase == 0u) {
-        ap_thermal_publish_tsen();
-        ap_thermal_kick_ext();
-        g_thermal_phase = 1u;
-    } else {
-        ap_thermal_publish_ext();
-        ap_thermal_kick_tsen();
-        g_thermal_phase = 0u;
-    }
+    ap_thermal_publish();
+    REG32(SARADC_BASE + 0xdcu) |= 0x05u;
 }
 
 /* It takes a command when no reply of ours is on its way, so up to 2.6 ms later: who cannot wait looks for rsp_seq afterwards */

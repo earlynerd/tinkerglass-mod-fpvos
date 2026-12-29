@@ -30,6 +30,33 @@
 
 #define FPVOS_THERM_FAULT_PA_C    (-99)
 #define FPVOS_THERM_FAULT_DIE_D10 (-999)
+#define FPVOS_THERM_STALE_LIMIT   10u /* 10 ticks @ 10 Hz = 1.0 s without fresh HW EOC */
+
+/* Per-sensor freshness tracker shared between L1C (txdfe.c) and host unit tests.
+ * stale[i] saturates at FPVOS_THERM_STALE_LIMIT so uint8_t never wraps after 25.6 s,
+ * and check_stale == 0 (retune / TX_PWR_SET) still enforces an already-stale cutoff. */
+struct fpvos_therm_watch {
+    uint32_t seq[3];
+    uint8_t  stale[3];
+};
+
+static inline int fpvos_therm_watch_update(struct fpvos_therm_watch *w, int magic_ok,
+                                           const uint32_t seq[3], int check_stale)
+{
+    int ok = magic_ok ? 1 : 0;
+    for (uint32_t i = 0u; i < 3u; i++) {
+        if (seq[i] == 0u) {
+            ok = 0;
+        } else if (seq[i] != w->seq[i]) {
+            w->seq[i]   = seq[i];
+            w->stale[i] = 0u;
+        } else if (check_stale && w->stale[i] < FPVOS_THERM_STALE_LIMIT) {
+            w->stale[i]++;
+        }
+        if (w->stale[i] >= FPVOS_THERM_STALE_LIMIT) ok = 0;
+    }
+    return ok;
+}
 
 static inline uint32_t fpvos_saradc_raw_to_mv(uint16_t raw10)
 {

@@ -115,6 +115,8 @@ jobs:
             service/open8030_mac.c service/open8030_dev.c service/s2_loader.c service/fpvos_tx_cal.c \
             test/fpvos_tx_pwr_test.c -lm -lpthread -o /tmp/fpvos_tx_pwr_test
           /tmp/fpvos_tx_pwr_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_thermal_test.c -o /tmp/fpvos_thermal_test
+          /tmp/fpvos_thermal_test
           cc -std=c11 -Wall -Wextra -Werror -Iinclude -Igen -Itinkerglass/device/sdk \
             service/fpvos_session.c service/s2_loader.c test/fpvos_session_test.c -lm -lpthread -o /tmp/fpvos_session_test
           /tmp/fpvos_session_test

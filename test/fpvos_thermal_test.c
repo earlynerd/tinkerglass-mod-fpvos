@@ -83,6 +83,64 @@ int main(void)
                         fpvos_tsen_avg_d10(tsen_bad0), &t);
     CHECK(t.valid == 0u && t.cutoff == 1u);
 
+    /* 5. Stale-reading watcher: per-sensor staleness, saturating uint8_t (no 25.6 s wrap),
+     *    check_stale=0 (retune / TX_PWR_SET) preserving cutoff, and recovery. */
+    struct fpvos_therm_watch w = { { 0u, 0u, 0u }, { 0u, 0u, 0u } };
+    uint32_t seq[3] = { 0u, 0u, 0u };
+
+    /* Uninitialized seq == 0 or bad magic must fail closed */
+    CHECK(fpvos_therm_watch_update(&w, 0, seq, 1) == 0);
+    CHECK(fpvos_therm_watch_update(&w, 1, seq, 1) == 0);
+    seq[0] = 1u; seq[1] = 1u; seq[2] = 0u;
+    CHECK(fpvos_therm_watch_update(&w, 1, seq, 1) == 0);
+    seq[2] = 1u;
+    CHECK(fpvos_therm_watch_update(&w, 0, seq, 1) == 0); /* bad magic fails even with nonzero seq */
+
+    /* Fresh startup with all 3 sensors nonzero + valid magic */
+    CHECK(fpvos_therm_watch_update(&w, 1, seq, 1) == 1);
+
+    /* Steady temperatures stay valid as long as hardware seq advances */
+    for (int tick = 0; tick < 20; tick++) {
+        seq[0]++; seq[1]++; seq[2]++;
+        CHECK(fpvos_therm_watch_update(&w, 1, seq, 1) == 1);
+    }
+
+    /* Test each sensor (PA0, PA1, Die) stalling individually while the other two keep advancing */
+    for (int s = 0; s < 3; s++) {
+        /* 9 stale ticks (0.9 s) stay within grace window */
+        for (int tick = 1; tick < (int)FPVOS_THERM_STALE_LIMIT; tick++) {
+            for (int j = 0; j < 3; j++) if (j != s) seq[j]++;
+            CHECK(fpvos_therm_watch_update(&w, 1, seq, 1) == 1);
+            CHECK(w.stale[s] == (uint8_t)tick);
+        }
+        /* Calling check_stale=0 (retune / TX_PWR_SET) before cutoff does not spuriously bump stale */
+        CHECK(fpvos_therm_watch_update(&w, 1, seq, 0) == 1);
+        CHECK(w.stale[s] == (uint8_t)(FPVOS_THERM_STALE_LIMIT - 1u));
+
+        /* Tick 10 (1.0 s): fails closed and saturates for 300+ ticks (>30 s, past uint8_t 256 wrap) */
+        for (int tick = 0; tick < 300; tick++) {
+            for (int j = 0; j < 3; j++) if (j != s) seq[j]++;
+            int ok = fpvos_therm_watch_update(&w, 1, seq, 1);
+            CHECK(ok == 0);
+            CHECK(w.stale[s] == (uint8_t)FPVOS_THERM_STALE_LIMIT);
+            fpvos_tx_temps_eval(ok ? 50 : 0, ok ? 50 : 0, ok ? 500 : 0, &t);
+            CHECK(t.valid == 0u && t.cutoff == 1u);
+            /* Retune / TX_PWR_SET (check_stale=0) MUST NOT lift an already-stale cutoff */
+            CHECK(fpvos_therm_watch_update(&w, 1, seq, 0) == 0);
+        }
+
+        /* Recovery: stalled sensor resumes advancing alongside the other live sensors */
+        seq[0]++; seq[1]++; seq[2]++;
+        CHECK(fpvos_therm_watch_update(&w, 1, seq, 1) == 1);
+        CHECK(w.stale[s] == 0u);
+    }
+
+    /* 32-bit sequence wraparound (0xffffffff -> 1, skipping 0) stays fresh */
+    seq[0] = 0xffffffffu; seq[1] = 0xffffffffu; seq[2] = 0xffffffffu;
+    CHECK(fpvos_therm_watch_update(&w, 1, seq, 1) == 1);
+    seq[0] = 1u; seq[1] = 1u; seq[2] = 1u;
+    CHECK(fpvos_therm_watch_update(&w, 1, seq, 1) == 1);
+
     printf("fpvos_thermal_test: all tests passed\n");
     return 0;
 }
