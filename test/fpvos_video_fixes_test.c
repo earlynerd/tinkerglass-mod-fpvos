@@ -465,7 +465,7 @@ static void test_video_osd_mac_routing_and_dedup(void) {
     uint8_t fea5_osd[64];
     memset(fea5_osd, 0, sizeof fea5_osd);
     fea5_osd[0] = 0xfe; fea5_osd[1] = 0xa5;
-    uint16_t tlen = (uint16_t)(mp << 4);
+    uint16_t tlen = (uint16_t)((mp + 1u) << 4); /* the type byte counts */
     fea5_osd[4] = (uint8_t)(tlen & 0xffu);
     fea5_osd[5] = (uint8_t)(tlen >> 8);
     fea5_osd[6] = 2;

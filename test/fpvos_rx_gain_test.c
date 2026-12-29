@@ -41,7 +41,7 @@ int main(void) {
             run(&g, db, 250u, spikes ? 68.0 : 0.0);
             const double p = db - 1.87 * g.down;
             assert(p < 59.3);
-            assert(p > 39.0 || g.down == 0u);
+            assert(p > 43.0 || g.down == 0u);
             const uint32_t was = g_changes;
             run(&g, db, 3000u, spikes ? 68.0 : 0.0);
             assert(g_changes == was);
@@ -85,6 +85,11 @@ int main(void) {
     assert(fpvos_rx_gain_index(5u, 4u, FPVOS_GAIN_TABLE_STEPS) == 9u);
     assert(fpvos_rx_gain_index(40u, 10u, FPVOS_GAIN_TABLE_STEPS) == 43u);
     assert(fpvos_rx_gain_index(0u, 0u, 0u) == 0u);
+
+    /* The level as the logs give it */
+    assert(fpvos_rx_gain_db(0u) == 0u && fpvos_rx_gain_db(1u) == 0u);
+    assert(fpvos_rx_gain_db(10000u) == 40u && fpvos_rx_gain_db(9999u) == 39u);
+    assert(fpvos_rx_gain_db(25119u) == 44u && fpvos_rx_gain_db(160000u) == 52u && fpvos_rx_gain_db(8300000u) == 69u);
 
     printf("fpvos_rx_gain_test: OK\n");
     return 0;

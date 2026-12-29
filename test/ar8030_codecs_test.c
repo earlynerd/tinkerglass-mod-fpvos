@@ -420,7 +420,7 @@ static void test_osd_and_air_commands(void) {
     uint8_t tel[64];
     memset(tel, 0, sizeof tel);
     tel[0] = 0xfe; tel[1] = 0xa5;
-    uint16_t tlen = (uint16_t)(mp << 4);
+    uint16_t tlen = (uint16_t)((mp + 1u) << 4); /* the type byte counts */
     tel[4] = (uint8_t)(tlen & 0xffu);
     tel[5] = (uint8_t)(tlen >> 8);
     tel[6] = 2;

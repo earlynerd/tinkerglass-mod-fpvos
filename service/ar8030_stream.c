@@ -118,6 +118,12 @@ static void handle_unit(ar8030_video_stream *s, const uint8_t *u, size_t len) {
     int is_first = is_slice && ((u[2] & 0x80u) != 0u);
     if (is_first || (type >= 32 && type <= 35) || type == 39) flush_au(s);
 
+    /* damaged: no picture is that large, and nothing in it would ever end this one */
+    if (s->au_len + len > AR8030_STREAM_MAX_BUF) {
+        s->au_len = 0u;
+        s->has_slice = s->is_key = s->has_vps = 0u;
+        s->hurt = 1u;
+    }
     static const uint8_t k_start[4] = { 0u, 0u, 0u, 1u };
     (void)buf_append(&s->au_buf, &s->au_len, &s->au_cap, k_start, sizeof k_start);
     (void)buf_append(&s->au_buf, &s->au_len, &s->au_cap, u, len);
@@ -160,6 +166,7 @@ static void take_times(ar8030_video_stream *s, const uint8_t *h) {
     s->air.known = h[AR8030_REC_TAG] == 'K' && (h[AR8030_REC_FEATURES] & AR8030_FEATURE_TIMES);
     s->air.capture_us = 0u;
     for (int i = 7; i >= 0; i--) s->air.capture_us = (s->air.capture_us << 8) | h[AR8030_REC_PTS + (unsigned)i];
+    s->air.encoded_us = 10u * le16(h + AR8030_REC_T_ENCODED);
     s->air.sent_us = 10u * (le16(h + AR8030_REC_T_ENCODED) + le16(h + AR8030_REC_T_QUEUED));
 }
 

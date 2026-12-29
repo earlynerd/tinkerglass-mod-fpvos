@@ -193,7 +193,7 @@ int s2_bridge_stream_fiq(uint32_t ant_select, uint32_t n_frames,
 #define S2_SLOT_READY        1u
 #define S2_SLOT_PLAYING      2u
 #define S2_FIQ_TLM_OFF       61504u /* 16 scheduler telemetry words inside each CMD_STREAM_DUPLEX slot */
-#define S2_FIQ_RXGAIN_OFF    61600u /* 2 words, antennas 0 and 1: 0 = never set, else 1<<31 | 2 dB steps down<<24 | bus errors<<16 | table index<<8 | gain byte */
+#define S2_FIQ_RXGAIN_OFF    61600u /* 2 words, antennas 0 and 1: 0 = never set, else 1<<31 | 2 dB steps down<<24 | bus errors<<16 | level in dB<<8 (0: not yet) | gain byte */
 #define S2_FIQ_COMB_OFF      61608u /* 1 word: 0 = one antenna, else how much of 0 and (<<16) of 1 was in the last burst's sum; 2^15 = 1 */
 #define S2_FIQ_SAY_OFF       61612u /* 1 word: FPVOS_SAY_REPORT */
 #define S2_FIQ_RXGAIN2_OFF   61616u /* 2 words, antennas 2 and 3 (same format as S2_FIQ_RXGAIN_OFF) */

@@ -606,11 +606,16 @@ static uint32_t rxgain_lite_steps(uint32_t n_ant) {
     }
     return packed;
 }
+/* After a look is complete: its level in dB into bits 8..15 of the antenna's report word, for the log */
+static void rxgain_level(uint32_t a) {
+    if (g_rxg[a].n != 0u || g_rxg[a].before <= 1u) return;
+    g_rxg_tlm[a] = (g_rxg_tlm[a] & ~0xff00u) | fpvos_rx_gain_db(g_rxg[a].before) << 8;
+}
 static void rxgain_lite_done(uint32_t n_ant, uint32_t bad) {
     volatile struct fpvos_l1c_mbox *mb = (volatile struct fpvos_l1c_mbox *)(uintptr_t)TG_S2DSP_L1C_DTCM_GLOBAL;
     for (uint32_t a = 0u; a < n_ant; a++) {
         uint32_t k = mb->gain_idx[a], byte = mb->gain_byte[a];
-        g_rxg_tlm[a] = 0x80000000u | ((k & 0x7fu) << 24) | ((g_rxg_err & 0xffu) << 16) | (k << 8) | byte;
+        g_rxg_tlm[a] = 0x80000000u | ((k & 0x7fu) << 24) | ((g_rxg_err & 0xffu) << 16) | (g_rxg_tlm[a] & 0xff00u) | byte;
         if (!bad && g_rxg[a].wait) g_comb_new = 4u;
         if (!bad) fpvos_rx_gain_written(&g_rxg[a]);
     }
@@ -627,6 +632,7 @@ static void rxgain_keep(void) {
     const uint32_t n_ant = g_comb_on == 2u ? 4u : 2u;
     for (uint32_t a = 0u; g_rxg_fix == RXGAIN_AUTO && g_rxg_on && a < n_ant; a++) {
         if (fpvos_rx_gain_ms(&g_rxg[a], g_lite_pwr[a])) g_rxg_due = 1u;
+        rxgain_level(a);
     }
     if (!g_rxg_due || g_rxg_err >= 16u) return;
     const uint32_t now = bb_now();
@@ -2555,7 +2561,10 @@ static void burst_pairs(void) {
 /* Between two bursts, off our reply's own writes */
 static void burst_gain(void) {
     for (uint32_t n = 0u; n < 4u && g_b.t.missed == 0u; n++) {
-        for (uint32_t a = 0u; g_rxg_fix == RXGAIN_AUTO && g_rxg_on && a < g_b.ants; a++) if (fpvos_rx_gain_ms(&g_rxg[a], g_lite_pwr[a])) g_rxg_due = 1u;
+        for (uint32_t a = 0u; g_rxg_fix == RXGAIN_AUTO && g_rxg_on && a < g_b.ants; a++) {
+            if (fpvos_rx_gain_ms(&g_rxg[a], g_lite_pwr[a])) g_rxg_due = 1u;
+            rxgain_level(a);
+        }
     }
 }
 /* Nothing was at the old place */

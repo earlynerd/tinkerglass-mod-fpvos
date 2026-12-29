@@ -994,7 +994,7 @@ static void join_lead(join_ctx *c, int linked) {
     pthread_mutex_lock(&c->rx_mu);
     const float fastest = fpvos_rx_osd(c->rx)->air.camlock;
     pthread_mutex_unlock(&c->rx_mu);
-    fpvos_video_lead_camera(c->vout, linked && c->live_tx && fpvos_setting_sync() ? (double)fastest : 0.0);
+    fpvos_video_lead_camera(c->vout, linked && c->live_tx && fpvos_setting_sync() ? (double)fastest : 0.0, 0);
     uint32_t period, anchor;
     const uint32_t seq = fpvos_video_lead(c->vout, &period, &anchor);
     if (!linked || !c->live_tx || seq == c->lead_sent) return;

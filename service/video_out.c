@@ -214,6 +214,7 @@ struct fpvos_video_out {
     fpvos_hz camera_hz, screen_hz;
     fpvos_lead_run *lead_run;
     double lead_fastest;  /* 0: the camera is let be */
+    int lead_tight;
     fpvos_lead_arrival arrived[N_ARRIVED];
     unsigned arrived_n;
     uint32_t lead_period, lead_anchor, lead_seq;
@@ -633,6 +634,7 @@ static void lead_step(fpvos_video_out *v, uint64_t vb) {
     memcpy(in, v->arrived, n * sizeof in[0]);
     v->arrived_n = 0u;
     const double fastest = v->follow ? 0.0 : v->lead_fastest;
+    r->tight = v->lead_tight;
     const double screen = fpvos_hz_over(&v->screen_hz) >= 2.0 ? fpvos_hz_of(&v->screen_hz) : 0.0;
     /* by the air unit's own clock: the first pictures come late after a pause, and by ours that reads as another rate for seconds */
     const double camera_us = fpvos_hz_over(&v->camera_hz) >= 2.0 ? v->camera_hz.period : 0.0;
@@ -725,10 +727,11 @@ int fpvos_video_follow(fpvos_video_out *v, unsigned fps) {
     return r;
 }
 
-void fpvos_video_lead_camera(fpvos_video_out *v, double fastest_hz) {
+void fpvos_video_lead_camera(fpvos_video_out *v, double fastest_hz, int tight) {
     if (!v) return;
     pthread_mutex_lock(&v->mu);
     v->lead_fastest = fastest_hz;
+    v->lead_tight = tight;
     pthread_mutex_unlock(&v->mu);
 }
 

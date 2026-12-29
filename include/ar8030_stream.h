@@ -62,6 +62,7 @@ typedef void (*ar8030_strip_cb)(const ar8030_strip *strip, const uint8_t *annexb
 typedef struct {
     uint64_t capture_us; /* by its own clock */
     uint32_t sent_us;
+    uint32_t encoded_us; /* and until it was out of the encoder */
     int      known;
 } ar8030_air_times;
 

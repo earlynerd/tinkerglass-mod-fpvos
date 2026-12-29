@@ -64,6 +64,11 @@ extern "C" {
 /* one that lists no camera settings has all of them but the lock */
 #define AR8030_CAM_UNLISTED  0x3efu
 
+/* Feature bits of its version message */
+#define AR8030_FEAT_CAM_IMU    0x04u /* the camera's IMU samples come with the pictures */
+#define AR8030_FEAT_864P120    0x40u
+#define AR8030_FEAT_PWR_LEVELS 0x80u
+
 typedef struct {
     uint8_t  cell[AR8030_OSD_ROWS][AR8030_OSD_COLS];
     uint8_t  attr[AR8030_OSD_ROWS][AR8030_OSD_COLS]; /* DisplayPort attribute; the low 2 bits are the font page */
@@ -103,6 +108,7 @@ typedef struct {
     size_t            msp_len;
     uint8_t           info[AR8030_INFO_MAX]; /* its info message, which may come in pieces */
     size_t            info_len;
+    uint32_t          bad_screens, bad_other; /* MSP messages with a wrong checksum: the OSD's (182), the others */
 } ar8030_osd_parser;
 
 void     ar8030_osd_init(ar8030_osd_parser *p);

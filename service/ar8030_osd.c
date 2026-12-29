@@ -66,8 +66,14 @@ static int msp_feed_byte(ar8030_osd_parser *p, uint8_t v) {
     uint8_t crc = 0u;
     for (size_t i = 3u; i + 1u < n; i++) crc = crc8_dvb_s2(crc, p->msp_buf[i]);
     uint16_t func = (uint16_t)((uint16_t)p->msp_buf[4] | ((uint16_t)p->msp_buf[5] << 8));
-    int ok = (crc == p->msp_buf[n - 1u]) && (func == 182u) &&
-             apply_osd_frame(p, p->msp_buf + 8u, size);
+    int ok = 0;
+    if (crc == p->msp_buf[n - 1u]) {
+        if (func == 182u) ok = apply_osd_frame(p, p->msp_buf + 8u, size);
+    } else if (func == 182u) {
+        p->bad_screens++;
+    } else {
+        p->bad_other++;
+    }
     p->msp_len = 0u;
     return ok;
 }
@@ -227,8 +233,9 @@ int ar8030_osd_push(ar8030_osd_parser *p, const uint8_t *d, size_t n) {
             p->air.p864 = d[i + 7u] == 'K' && d[i + 8u] == 'A' && (d[i + 10u] & 0x40u);
             p->air.versions++;
             i += 7u + len;
-        } else if (type == 2u && i + 7u + len <= n) {
-            for (size_t k = 0u; k < len; k++) fresh |= msp_feed_byte(p, d[i + 7u + k]);
+        } else if (type == 2u && len && i + 7u + len <= n) {
+            /* the length counts the type byte: taking one more puts a 0 into every screen longer than one message */
+            for (size_t k = 0u; k + 1u < len; k++) fresh |= msp_feed_byte(p, d[i + 7u + k]);
             i += 7u + len;
         } else {
             i += 2u;

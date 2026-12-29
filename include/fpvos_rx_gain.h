@@ -20,7 +20,7 @@
 #define FPVOS_GAIN_CLIP            4000000u /* 66 dB: the true level is unknown */
 #define FPVOS_GAIN_HIGH            794000u  /* 59 */
 #define FPVOS_GAIN_TARGET          158000u  /* 52 */
-#define FPVOS_GAIN_LOW             10000u   /* 40 */
+#define FPVOS_GAIN_LOW             25119u   /* 44 */
 #define FPVOS_GAIN_CLIP_STEPS      6u
 #define FPVOS_GAIN_TABLE_STEPS     44u      /* Band 4 RFIC gain LUT entries (0x16..0x80) */
 #define FPVOS_GAIN_MAX_DOWN        38u      /* full near-field attenuation headroom across 44-step table */
@@ -51,6 +51,15 @@ typedef struct {
 #ifndef FPVOS_RXGAIN_FN
 #define FPVOS_RXGAIN_FN     static inline
 #endif
+
+/* A power reading in whole dB, rounded down; 0 for none. For the logs: shifts and multiplications only, for the bridge. */
+static inline uint32_t fpvos_rx_gain_db(uint32_t power) {
+    const uint64_t p = (uint64_t)power << 16 | 0x0fffu;
+    uint64_t t = 65536u;
+    uint32_t db = 0u;
+    while (db < 99u && ((t * 82505u) >> 16) <= p) t = (t * 82505u) >> 16, db++; /* 82505: 1 dB, in 1/65536 */
+    return db;
+}
 
 /* Index into the Band 4 gain table: `down` steps below `base`, at most the last one */
 static inline uint32_t fpvos_rx_gain_index(uint32_t base, uint32_t down, uint32_t steps) {

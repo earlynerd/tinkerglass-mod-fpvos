@@ -29,6 +29,7 @@
 #define FPVOS_LEAD_STAY_US      150.0   /* a better place by less than this is not worth a move */
 #define FPVOS_LEAD_CREEP_US     0.5     /* the grid comes earlier at least this fast, a frame */
 #define FPVOS_LEAD_DROPPED_US   100000.0 /* a picture too late is dropped: weighed as this much wait */
+#define FPVOS_LEAD_TIGHT_US     30000.0 /* the same for LEAD TIGHT: shorter waits, a few pictures in a hundred late */
 #define FPVOS_LEAD_RATE_S       40.0    /* the air clock's rate against ours: a reading a second, so many seconds */
 #define FPVOS_LEAD_RATE_MIN     10u
 #define FPVOS_LEAD_MAX_PPM      300.0
@@ -56,6 +57,7 @@ typedef struct {
     int      have, held, chasing, since;
     double   T0, E0, T, E;                 /* the first grid (the rate's reference), and the grid now */
     double   follow_err, wait_us, late;
+    double   drop_us;                      /* what a late picture weighs, 0: FPVOS_LEAD_DROPPED_US */
     uint32_t period_q8, anchor;            /* as last said, 0: nothing yet */
     uint64_t said_t;
     double   said_E, said_T;
@@ -133,7 +135,7 @@ static inline int fpvos_lead_order(const void *a, const void *b) {
  * one of the pictures, so those are tried. Of the ones within stay of the best, the nearest to G, where it is now.
  * wait_us and late: the figures at G. */
 static inline double fpvos_lead_target(fpvos_lead *l, uint32_t n, double P, double cutoff, double G, double stay) {
-    const double drop = FPVOS_LEAD_DROPPED_US;
+    const double drop = l->drop_us > 0 ? l->drop_us : FPVOS_LEAD_DROPPED_US;
     const double now = fpvos_lead_cost(l->u, n, P, cutoff, drop, G, &l->wait_us, &l->late);
     if (!n) return G;
     memcpy(l->s, l->u, n * sizeof l->s[0]);
@@ -318,6 +320,7 @@ static inline int fpvos_lead_update(fpvos_lead *l, uint64_t now_us, double refre
 /* ---- at the screen's refreshes ---- */
 
 typedef struct {
+    int      tight;                        /* LEAD TIGHT is chosen */
     fpvos_lead lead;
     double     Pm, Pc;              /* the refresh and the camera's frame (us) as taken, 0: not yet known */
     uint64_t   vb_prev;
@@ -366,6 +369,7 @@ static inline int fpvos_lead_vblank(fpvos_lead_run *r, uint64_t vb, const fpvos_
         for (unsigned i = 0; i < n; i++)
             fpvos_lead_add(&r->lead, in[i].t_us, in[i].cap_us, fpvos_lead_mod((double)in[i].t_us - (double)r->vb_prev, r->Pm));
     r->vb_prev = vb;
+    r->lead.drop_us = r->tight ? FPVOS_LEAD_TIGHT_US : 0;
     if (++r->frames < 10) return 0;
     r->frames = 0;
     double k = floor(r->Pc / r->Pm + 0.5);
