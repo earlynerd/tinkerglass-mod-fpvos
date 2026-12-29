@@ -20,7 +20,9 @@
 #define TXDFETOP_MMIO       0x52080000u
 /* "TXDFE2" and "AFE_TX2" name the lane this goggles transmits on: lane 2 on the Goggles 3, lane 0 on the N3 (contract). The
  * digital lanes are 0x3000 apart from 0x52081000, the analog ones 0x100 apart from 0x48059400. */
+#ifndef TXDFE_LANE
 #define TXDFE_LANE          ((uint32_t)TG_S2DSP_TXDFE_5G_LANE)
+#endif
 #define TXDFE2_MMIO         ((uint32_t)TG_S2DSP_TXDFE_5G_MMIO)
 #define TXDFE2_RAMP_LUT     (TXDFE2_MMIO + 0x2f00u) /* 64-tap raised-cosine TX ramp RAM */
 _Static_assert(TG_S2DSP_TXDFE_5G_MMIO == 0x52081000 + TG_S2DSP_TXDFE_5G_LANE * 0x3000, "TXDFE lane and address disagree");
@@ -249,8 +251,8 @@ static enum fpvos_l1c_status tx_cal_set(uint32_t a0, uint32_t a1, uint32_t a2,
                                         volatile struct fpvos_l1c_tx_tlm *tlm)
 {
     uint32_t lane = a0 & 0x0fu;
-    if (lane != 2u && lane != 3u) return FPVOS_L1C_BAD_ARG;
-    struct fpvos_tx_cal *c = &g_tx_cal[lane - 2u];
+    if (lane != TXDFE_LANE && lane != TXDFE_LANE + 1u) return FPVOS_L1C_BAD_ARG;
+    struct fpvos_tx_cal *c = &g_tx_cal[lane - TXDFE_LANE];
     c->flags   = (uint8_t)((a0 >> 8) & (FPVOS_TX_CAL_IQMC_EN | FPVOS_TX_CAL_DC_EN));
     c->c_phase = fpvos_tx_clamp_s12((int16_t)(a1 & 0xffffu));
     uint16_t gq = (uint16_t)((a1 >> 16) & 0x3fffu);
@@ -479,7 +481,7 @@ static enum fpvos_l1c_status tx_run_loopback(uint32_t a0, uint32_t a1, uint32_t 
         tx_publish_tlm(tlm);
         return FPVOS_L1C_OK;
     }
-    if (lane != 2u) return FPVOS_L1C_BAD_ARG; /* TXDFE2 / AFE_TX2 is Lane 2 (RFIC1 Ch0) */
+    if (lane != TXDFE_LANE) return FPVOS_L1C_BAD_ARG; /* Lane 2 on G3, Lane 0 on N3 */
 
     uint32_t lo_khz = mb->center_khz ? mb->center_khz : 5839500u;
     uint32_t pll_words[4];
@@ -496,11 +498,12 @@ static enum fpvos_l1c_status tx_run_loopback(uint32_t a0, uint32_t a1, uint32_t 
         return (st != FPVOS_L1C_OK) ? st : FPVOS_L1C_TX_REJECTED;
     }
 
-    /* Configure RXDFE on RFIC1 lanes (0x0c, 27.0 MS/s 16-bit -> IQ_RING_DEFAULT 0x732f0000). */
+    /* Configure RXDFE on the TX RFIC's lane pair (0x0c on G3, 0x03 on N3; 27.0 MS/s 16-bit -> IQ_RING_DEFAULT). */
+    const uint32_t rx_mask = 0x03u << TXDFE_LANE;
     struct fpvos_l1c_rxdfe_cfg rc;
     (void)fpvos_l1c_rate_params(FPVOS_L1C_RATE_27M0, &rc);
     if (dcoc_byp) rc.d6 |= 0x00400000u;
-    g_rx_active_mask = 0x0cu;
+    g_rx_active_mask = rx_mask;
     g_rx_rate_mode   = FPVOS_L1C_RATE_27M0;
     g_rx_resamp_step = rc.d32;
     g_rx_nco_step    = 0u;
@@ -510,7 +513,7 @@ static enum fpvos_l1c_status tx_run_loopback(uint32_t a0, uint32_t a1, uint32_t 
     g_rx_ring_len    = rc.block_bytes * rc.ring_blocks;
     rxdfe_start_modem_timer();
     for (unsigned l = 0u; l < RXDFE_NUM_LANES; l++) {
-        if (0x0cu & (1u << l)) rxdfe_init_lane(l, &rc, 0u, rc.d32);
+        if (rx_mask & (1u << l)) rxdfe_init_lane(l, &rc, 0u, rc.d32);
         else S2_REG32(rxdfe_lane_base(l) + 0xa0u) = 0u;
     }
     S2_REG32(RXDFE_GLOB_BASE + 0x20u) = 0xd1d1d0d0u;
@@ -524,10 +527,10 @@ static enum fpvos_l1c_status tx_run_loopback(uint32_t a0, uint32_t a1, uint32_t 
     S2_REG32(RXDFE_GLOB_BASE + 0x60u) = 0x00000010u;
     rxdfe_door2_stop();
     rxdfe_arm_dump_dma(g_rx_ring_base, g_rx_ring_len);
-    S2_REG32(rxdfe_lane_base(2u) + 0xb4u) = 1u;
-    S2_REG32(rxdfe_lane_base(3u) + 0xb4u) = 1u;
-    g_rx_submitted[2] = 1u;
-    g_rx_submitted[3] = 1u;
+    S2_REG32(rxdfe_lane_base(TXDFE_LANE) + 0xb4u) = 1u;
+    S2_REG32(rxdfe_lane_base(TXDFE_LANE + 1u) + 0xb4u) = 1u;
+    g_rx_submitted[TXDFE_LANE] = 1u;
+    g_rx_submitted[TXDFE_LANE + 1u] = 1u;
     cm7_dsb();
 
     /* Build 1.000 ms CW or SHARERAM DMA loopback descriptor on TXDFE2 (Lane 2). */
@@ -592,20 +595,20 @@ static enum fpvos_l1c_status tx_run_loopback(uint32_t a0, uint32_t a1, uint32_t 
     S2_REG32(TXDFE2_DOORBELL) = 2u;
     cm7_dsb();
 
-    /* Exact stock simultaneous 1.000 ms TXDFE2 + RXDFE(2,3) loopback sequencer (PA STRICTLY OFF!). */
-    const uint32_t tm = 1u << (18u + 2u); /* Lane 2 */
-    const uint32_t rm = 0x0cu << 18;      /* Lanes 2 & 3 */
+    /* Exact stock simultaneous 1.000 ms TXDFE + RXDFE loopback sequencer (PA STRICTLY OFF!). */
+    const uint32_t tm = 1u << (18u + TXDFE_LANE); /* Lane 2 on G3, Lane 0 on N3 */
+    const uint32_t rm = rx_mask << 18;            /* Lanes 2 & 3 on G3, Lanes 0 & 1 on N3 */
     const uint32_t seq[16] = {
         0x00000001u,
         0x29000001u,               /* FEM Bank 1 = 0x00 (PA STRICTLY OFF!) */
         0x23890001u, 0x238b0001u, 0x238d0001u, 0x238f0001u,
-        0x38800001u | tm,          /* TXDFE2 start */
-        0x30010a8cu | tm,          /* TXDFE2/DAC gate ON (+21.97 us) */
-        0x3800000au | rm,          /* RXDFE(2,3) simultaneous capture start (+10 ticks) */
+        0x38800001u | tm,          /* TXDFE start */
+        0x30010a8cu | tm,          /* TXDFE/DAC gate ON (+21.97 us) */
+        0x3800000au | rm,          /* RXDFE simultaneous capture start (+10 ticks) */
         0x0000ffffu,               /* wait 65535 ticks */
-        0x3880dfb1u | tm,          /* TXDFE2 flush at +1.000 ms (0x1e000 - 0x50 - 0xffff) */
+        0x3880dfb1u | tm,          /* TXDFE flush at +1.000 ms (0x1e000 - 0x50 - 0xffff) */
         0x38000050u | rm,          /* RXDFE stop (+0x50 ticks) */
-        0x300001eau | tm,          /* TXDFE2/DAC gate OFF (+0x1ea ticks) */
+        0x300001eau | tm,          /* TXDFE/DAC gate OFF (+0x1ea ticks) */
         0x29000001u,               /* FEM Bank 1 = 0x00 */
         0x10000000u,
         0x00000001u,
@@ -626,9 +629,9 @@ static enum fpvos_l1c_status tx_run_loopback(uint32_t a0, uint32_t a1, uint32_t 
     S2_REG32(MDM_SEQ0_CTRL + 0x10u) = 0x00000001u;
     cm7_dsb();
 
-    /* Wait up to ~10 ms for RXDFE lane 2 completion (1.000 ms burst + margins) + DMA drain. */
+    /* Wait up to ~10 ms for RXDFE lane completion (1.000 ms burst + margins) + DMA drain. */
     for (uint32_t w = 0u; w < 2000000u; w++) {
-        if (S2_REG32(rxdfe_lane_base(2u) + 0xbcu) >= 1u) break;
+        if (S2_REG32(rxdfe_lane_base(TXDFE_LANE) + 0xbcu) >= 1u) break;
         cm7_nop();
     }
     rfic_delay_us(200u);
@@ -806,8 +809,8 @@ static void tx_poll_oneshot(volatile struct fpvos_l1c_mbox *mb)
 
     int tx = (cmd->txdfe_en == 1u);
     uint32_t b_ticks = 0u;
-#if defined(S2_BOARD_N3)
     const volatile uint32_t *td = (const volatile uint32_t *)(uintptr_t)L1C_TXDFE_DESC_ADDR;
+#if defined(S2_BOARD_N3)
     const uint32_t play = tx ? fpvos_txdfe_play_ticks(td[1], td[12]) : 0u; /* at the rate it is sent, not 15.36 MS/s */
     if (tx) b_ticks = play + TXDFE_TAIL_TICKS_V;
     if ((tx && play == 0u) || !tx_n3_program(spi_copy, scnt, desc_copy, dcnt, tx, b_ticks)) {
@@ -818,22 +821,13 @@ static void tx_poll_oneshot(volatile struct fpvos_l1c_mbox *mb)
         cm7_dsb();
         return;
     }
-    if (tx) {
-        if (!fpvos_l1c_tx_safety_check(spi_copy, scnt, dcnt, b_ticks)) {
-            cmd->status    = 0xe000002au;
-            cmd->arm_magic = 0u;
-            shm[21]++;
-            mb->tx_rejects++;
-            cm7_dsb();
-            return;
-        }
-        cmd->txdfe_widx = txdfe2_submit(td);
-    }
 #else
     if (tx) {
-        const volatile uint32_t *td = (const volatile uint32_t *)(uintptr_t)L1C_TXDFE_DESC_ADDR;
         uint32_t n_syms = (td[1] >> 14) & 0x3ffu;
         b_ticks = ((n_syms + 1u) << 13) + TXDFE_TAIL_TICKS_V;
+    }
+#endif
+    if (tx) {
         /* Strict stock calibration + SCP thermal + duty-cycle + cold-switching gate. */
         if (g_tx_blobs_mask != 0x07u || !g_tx_pwr_solved || g_tx_sol.reject_mask != 0u ||
             g_tx_temps.cutoff || !fpvos_tx_duty_allow(&g_tx_duty, b_ticks, FPVOS_TX_DUTY_MAX_TICKS)) {
@@ -845,7 +839,7 @@ static void tx_poll_oneshot(volatile struct fpvos_l1c_mbox *mb)
             cm7_dsb();
             return;
         }
-        /* Authoritatively patch RFIC1 gain to L1C's solved value before validating SPI & desc. */
+        /* Authoritatively patch RFIC TX gain to L1C's solved value before validating SPI & desc. */
         if (fpvos_sched_spi_patch_gain(spi_copy, scnt, g_tx_sol.rfic_tx_gain) == 0u ||
             !fpvos_l1c_tx_safety_check_ex(spi_copy, scnt, desc_copy, dcnt, b_ticks, g_tx_sol.rfic_tx_gain)) {
             cmd->status    = 0xe000002au;
@@ -858,7 +852,6 @@ static void tx_poll_oneshot(volatile struct fpvos_l1c_mbox *mb)
         fpvos_tx_duty_record(&g_tx_duty, b_ticks);
         cmd->txdfe_widx = txdfe2_submit(td);
     }
-#endif
 
     uint32_t exec_bb = bb_timer_read();
     seq0_load_and_fire(spi_copy, scnt, desc_copy, dcnt, 0, 0u);
@@ -973,14 +966,9 @@ static void tx_poll_sched(volatile struct fpvos_l1c_mbox *mb, volatile struct fp
         tx_force_safe_off();
         return;
     }
-    if (live && !fpvos_l1c_tx_safety_check(spi_copy, scnt, dcnt, sc->burst_ticks)) {
-        sc->enable = 0u;
-        mb->tx_rejects++;
-        tx_force_safe_off();
-        return;
-    }
 #else
     fpvos_l1c_rfc_patch_fem_rx(desc_copy, dcnt, (uint8_t)g_fem_rx_b1);
+#endif
 
     if (live) {
         /* Strict stock calibration + SCP thermal + duty-cycle + cold-switching gate. */
@@ -1015,7 +1003,6 @@ static void tx_poll_sched(volatile struct fpvos_l1c_mbox *mb, volatile struct fp
             return;
         }
     }
-#endif
 
     if (live) {
         if (!g_tx_inited) (void)txdfe2_init();

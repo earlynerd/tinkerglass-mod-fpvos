@@ -4,7 +4,7 @@
  * the radio is touched, and DJI's own radio left alone on USB. Nothing here opens a device: the paths are in a temporary directory and the Android calls are
  * stand-ins.
  *
- *   as the N3 image is shipped, again with -DN3_TX_LIVE (transmit on), and with -DGOGGLES3 for the other goggles
+ *   as the N3 image is shipped (transmit on), again with -DN3_TX_OFF (receive only), and with -DGOGGLES3 for the other goggles
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
@@ -50,17 +50,19 @@
 #define TG_PLATFORM "zv300"
 #undef TG_S2DSP_BOARD_N3
 #undef TG_S2DSP_TX_LIVE
+#undef TG_S2DSP_TX_SAFE_GAIN_MAX
 #undef TG_PATHS_VIEW_BIN
 #define TG_S2DSP_BOARD_N3 1
+#define TG_S2DSP_TX_SAFE_GAIN_MAX 21
 #undef TG_S2DSP_FEM_5G_TX
 #define TG_S2DSP_FEM_5G_TX 20
 #define TG_PATHS_VIEW_BIN "/vendor/tg_fpvos_fpvos_view"
-#ifdef N3_TX_LIVE
-#define NAME "N3, transmit on"
-#define TG_S2DSP_TX_LIVE 1
+#ifdef N3_TX_OFF
+#define NAME "N3, receive only"
+#define TG_S2DSP_TX_LIVE 0
 #else
 #define NAME "N3"
-#define TG_S2DSP_TX_LIVE 0
+#define TG_S2DSP_TX_LIVE 1
 #endif
 #endif
 

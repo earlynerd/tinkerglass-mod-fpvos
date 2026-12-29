@@ -2737,7 +2737,7 @@ int cmd_join(int argc, char **argv) {
             }
             if (tuned && do_tx_cal) {
                 fpvos_tx_cal_result cres;
-                if (fpvos_tx_cal_run(2u, 0, 1, &cres) != 0) {
+                if (fpvos_tx_cal_run((uint8_t)TG_S2DSP_TXDFE_5G_LANE, 0, 1, &cres) != 0) {
                     fprintf(stderr, "join: warning: PA-OFF internal loopback TX IQMC/LO cal failed; using unity trims\n");
                 }
                 /* Restore normal RXDFE 15.36 MS/s RX mode after loopback capture. */

@@ -3,7 +3,7 @@
  * registers, for both boards. Modelled on OpenOFDM's test/n3_l1c_test.c (MIT).
  *
  *   cc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-function -Iinclude -DS2_BOARD_N3 test/fpvos_l1c_n3_test.c -o t && ./t
- *   the first again with -DN3_TX_LIVE, for the transmit driver the shipped N3 image leaves out
+ *   the first again with -DN3_TX_OFF, for the receive-only build (tx_live = 0)
  *   cc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-function -Iinclude test/fpvos_l1c_n3_test.c -o t && ./t
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
@@ -12,7 +12,8 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#ifdef N3_TX_LIVE
+#if defined(S2_BOARD_N3) && !defined(N3_TX_OFF)
+#define N3_TEST_TX 1
 #include <sys/mman.h>
 #endif
 
@@ -80,16 +81,20 @@ static uint32_t *mock32(uint32_t addr)
 
 #include "../gen/tg_fpvos_contract.h"
 #ifdef S2_BOARD_N3 /* the checked-in header is the Goggles 3's; these are contract.json's for the N3 */
+#undef TG_S2DSP_BOARD_N3
 #undef TG_S2DSP_TX_LIVE
+#undef TG_S2DSP_TX_SAFE_GAIN_MAX
 #undef TG_S2DSP_FEM_5G_TX
 #undef TG_S2DSP_TXDFE_5G_LANE
 #undef TG_S2DSP_TXDFE_5G_MMIO
 #undef TG_S2DSP_AFE_TX_5G_MMIO
-#ifdef N3_TX_LIVE
-#define TG_S2DSP_TX_LIVE 1
-#else
+#define TG_S2DSP_BOARD_N3 1
+#ifdef N3_TX_OFF
 #define TG_S2DSP_TX_LIVE 0
+#else
+#define TG_S2DSP_TX_LIVE 1
 #endif
+#define TG_S2DSP_TX_SAFE_GAIN_MAX 21
 #define TG_S2DSP_FEM_5G_TX 20
 #define TG_S2DSP_TXDFE_5G_LANE 0
 #define TG_S2DSP_TXDFE_5G_MMIO 1376260096
@@ -105,7 +110,7 @@ static uint32_t *mock32(uint32_t addr)
 #include "../dsp/m7/l1c/rxdfe.c"
 #undef rxdfe_set_dcoc_bypass
 #undef rxdfe_measure_dc
-#ifdef N3_TX_LIVE
+#ifdef N3_TEST_TX
 #include "../dsp/m7/l1c/txdfe.c"
 #endif
 
@@ -201,7 +206,7 @@ static void test_cold_boot(void)
     CHECK(rfic_init_afe_clocks() == 1);
     CHECK(*slot(0x48058204u) == 8u && *slot(0x48058200u) == 1u);
 #ifdef S2_BOARD_N3
-#ifdef N3_TX_LIVE
+#ifdef N3_TEST_TX
     CHECK(tx_dac_touched && *slot(0x480580a0u) == 1u);
     for (uint32_t off = 0x00u; off <= 0x14u; off += 4u) CHECK(*slot(0x48059400u + off) == 0u); /* off at idle */
     CHECK(*slot(0x48059480u) == 0u && *slot(0x48059484u) == 0u);
@@ -372,8 +377,75 @@ static void test_goggles3_pins(void)
 }
 #endif
 
-#ifdef N3_TX_LIVE
-/* The transmit driver on the N3: lane 0, the chip of antennas 0/1, and the amplifiers back to what the gain wants. */
+#ifdef N3_TEST_TX
+static void stage_synthetic_tx_blobs(void)
+{
+    uint8_t *pwr = (uint8_t *)(uintptr_t)FPVOS_TX_PWR_TABLE_ADDR;
+    uint8_t *rf  = (uint8_t *)(uintptr_t)FPVOS_TX_RF_NVRAM_ADDR;
+    uint8_t *amt = (uint8_t *)(uintptr_t)FPVOS_TX_AMT_TABLE_ADDR;
+    memset(pwr, 0, FPVOS_TX_PWR_BLOCK_BYTES);
+    memset(rf,  0, FPVOS_TX_RFNV_BYTES);
+    memset(amt, 0, FPVOS_TX_AMT_BYTES);
+
+    for (uint32_t m = 0u; m < 10u; m++) {
+        for (uint32_t c = 0u; c < 255u; c++) pwr[FPVOS_TX_PWR_B3_OFF + m * 255u + c] = 36u;
+        for (uint32_t c = 0u; c < 150u; c++) pwr[FPVOS_TX_PWR_B4_OFF + m * 150u + c] = 25u;
+        pwr[FPVOS_TX_PWR_B4_OFF + m * 150u + 0u]   = 0x9cu;
+        pwr[FPVOS_TX_PWR_B4_OFF + m * 150u + 120u] = 0x9cu;
+        for (uint32_t c = 0u; c < 50u; c++)  pwr[FPVOS_TX_PWR_B5_OFF + m * 50u + c]  = 32u;
+    }
+    for (uint32_t b = 3u; b <= 5u; b++) {
+        uint8_t *gtbl = rf + FPVOS_TX_RFNV_GAIN_TBL + b * 0x13cu;
+        for (uint32_t i = 0u; i < 79u; i++) {
+            uint32_t rfic  = 0xc0u - (i * (0xc0u - 0x04u)) / 78u;
+            uint32_t shift = (i < 60u) ? 0u : ((i < 70u) ? 1u : 2u);
+            uint32_t v = (shift << 28) | rfic;
+            gtbl[i * 4u + 0u] = (uint8_t)(v & 0xffu);
+            gtbl[i * 4u + 1u] = (uint8_t)((v >> 8) & 0xffu);
+            gtbl[i * 4u + 2u] = (uint8_t)((v >> 16) & 0xffu);
+            gtbl[i * 4u + 3u] = (uint8_t)((v >> 24) & 0xffu);
+        }
+        rf[FPVOS_TX_RFNV_TEMP_EN + b] = 1u;
+        for (uint32_t i = 0u; i < 23u; i++) {
+            rf[FPVOS_TX_RFNV_TEMP_CURVE + b * 46u + i * 2u + 0u] = (uint8_t)(int8_t)(-50 + (int)i * 5);
+            rf[FPVOS_TX_RFNV_TEMP_CURVE + b * 46u + i * 2u + 1u] = (uint8_t)(int8_t)(((int)i - 10) / 2);
+        }
+    }
+    amt[FPVOS_TX_AMT_FLAGS_OFF] = 0x80u;
+    for (uint32_t b = 3u; b <= 5u; b++) {
+        for (uint32_t a = 0u; a < 4u; a++) {
+            amt[FPVOS_TX_AMT_STEP_BASE + b * 8u + a] = 20u;
+            amt[FPVOS_TX_AMT_TEMP_BASE + b * 16u + a * 2u + 0u] = 25u;
+            amt[FPVOS_TX_AMT_TEMP_BASE + b * 16u + a * 2u + 1u] = 1u;
+        }
+    }
+}
+
+static void set_scp_temps(int16_t pa0, int16_t pa1, int16_t die_d10)
+{
+    *slot(FPVOS_TX_SCP_TEMP_PA0) = (uint32_t)(uint16_t)pa0;
+    *slot(FPVOS_TX_SCP_TEMP_PA1) = (uint32_t)(uint16_t)pa1;
+    *slot(FPVOS_TX_SCP_TEMP_DIE) = (uint32_t)(uint16_t)die_d10;
+}
+
+static void solve_n3_tx_pwr(void)
+{
+    struct fpvos_l1c_tx_tlm tlm;
+    stage_synthetic_tx_blobs();
+    set_scp_temps(35, 35, 450);
+    g_tx_hot = 0u;
+    g_tx_held = 0u;
+    g_tx_thermal_ms = 0u;
+    g_tx_duty_rejects = 0u;
+    fpvos_tx_duty_reset(&g_tx_duty);
+    CHECK(tx_pwr_init(FPVOS_TX_REGION_CE, 25, &tlm) == FPVOS_L1C_OK);
+    /* ant=0, mode=2, mimo=0, papr=0, req=+10.0 dBm (20 hdb) */
+    uint32_t packed = 0u | (2u << 4) | ((uint32_t)(uint8_t)20 << 16);
+    CHECK(tx_pwr_set(5839000u, packed, 0u, &tlm) == FPVOS_L1C_OK);
+    CHECK(g_tx_pwr_solved == 1u && g_tx_sol.tx_lane == 0u && g_tx_sol.spdt_b2 == 0u && g_tx_sol.fem_tx_b1 == 0x14u);
+}
+
+/* The transmit driver on the N3: lane 0, the chip of antennas 0/1, unified solver, loopback cal, and FEM restore. */
 static void test_n3_tx(void)
 {
     reset();
@@ -406,6 +478,59 @@ static void test_n3_tx(void)
     CHECK(n_wrs > 0u);
     for (unsigned i = 0; i < n_wrs; i++) CHECK(wrs[i].port == 1u && wrs[i].amps != 0x14u);
     CHECK(*slot(BANK1_REG) == g_fem_rx_b1);
+
+    /* Unified TX power solver on N3: 2 TX antennas (0..1) -> lanes 0..1, no Bank 2 SPDT, ant >= 2 rejected. */
+    void *blobs = mmap((void *)(uintptr_t)FPVOS_TX_PWR_TABLE_ADDR, 0x10000u, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    CHECK(blobs == (void *)(uintptr_t)FPVOS_TX_PWR_TABLE_ADDR);
+    if (blobs == (void *)(uintptr_t)FPVOS_TX_PWR_TABLE_ADDR) {
+        stage_synthetic_tx_blobs();
+        struct fpvos_tx_temps t_ok;
+        fpvos_tx_temps_eval(35, 35, 450, &t_ok);
+        const uint8_t *pwr = (const uint8_t *)(uintptr_t)FPVOS_TX_PWR_TABLE_ADDR;
+        const uint8_t *rf  = (const uint8_t *)(uintptr_t)FPVOS_TX_RF_NVRAM_ADDR;
+        const uint8_t *amt = (const uint8_t *)(uintptr_t)FPVOS_TX_AMT_TABLE_ADDR;
+        struct fpvos_tx_pwr_query q = { .freq_khz = 5839000u, .ant_idx = 0u, .pwr_mode = 2u, .req_pwr_hdb = 20 };
+        struct fpvos_tx_pwr_solution sol;
+        fpvos_tx_pwr_solve(&q, pwr, rf, amt, 0x07u, 25, &t_ok, &sol);
+        CHECK(sol.reject_mask == 0u && sol.tx_lane == 0u && sol.spdt_b2 == 0u && sol.fem_tx_b1 == 0x14u);
+        q.ant_idx = 1u;
+        fpvos_tx_pwr_solve(&q, pwr, rf, amt, 0x07u, 25, &t_ok, &sol);
+        CHECK(sol.reject_mask == 0u && sol.tx_lane == 1u && sol.spdt_b2 == 0u && sol.fem_tx_b1 == 0xa0u);
+        q.ant_idx = 2u;
+        fpvos_tx_pwr_solve(&q, pwr, rf, amt, 0x07u, 25, &t_ok, &sol);
+        CHECK((sol.reject_mask & FPVOS_TX_REJ_BAD_ANT) != 0u);
+
+        /* tx_cal_set accepts N3 lanes 0/1 and rejects G3 lane 2. */
+        struct fpvos_l1c_tx_tlm tlm;
+        CHECK(tx_cal_set(0u | (FPVOS_TX_CAL_DC_EN << 8), 0x08000000u, 0x00010002u, &tlm) == FPVOS_L1C_OK);
+        CHECK(tx_cal_set(1u | (FPVOS_TX_CAL_DC_EN << 8), 0x08000000u, 0x00010002u, &tlm) == FPVOS_L1C_OK);
+        CHECK(tx_cal_set(2u | (FPVOS_TX_CAL_DC_EN << 8), 0x08000000u, 0x00010002u, &tlm) == FPVOS_L1C_BAD_ARG);
+        CHECK(tx_cal_set(0u, 0x08000000u, 0u, &tlm) == FPVOS_L1C_OK);
+
+        /* rfic_apply_tx_rf_cal and rfic_tx_loopback_enter: lanes 0/1, physical SPI1, RX ADC lanes 0/1, PA OFF. */
+        reset();
+        uint8_t lpf_cap = 0u;
+        CHECK(rfic_apply_tx_rf_cal(2u, &sol, 0u, &lpf_cap) == FPVOS_L1C_BAD_ARG);
+        CHECK(rfic_apply_tx_rf_cal(0u, &sol, 0u, &lpf_cap) == FPVOS_L1C_OK);
+        CHECK(n_wrs > 0u);
+        for (unsigned i = 0u; i < n_wrs; i++) CHECK(wrs[i].port == 1u); /* physical SPI1 (logical port 0) */
+
+        reset();
+        const uint32_t pll[4] = { 0x0731u, 0x0664u, 0x0589u, 0x04cbu };
+        uint32_t fem_b1 = 0xffu;
+        CHECK(rfic_tx_loopback_enter(2u, 0x10u, 0, 5839500u, pll, 0, &fem_b1) == FPVOS_L1C_BAD_ARG);
+        CHECK(rfic_tx_loopback_enter(0u, 0x10u, 0, 5839500u, pll, 0, &fem_b1) == FPVOS_L1C_OK);
+        CHECK(fem_b1 == 0u && *slot(BANK1_REG) == 0u);
+        CHECK(*slot(AFE_BASE + 0x1000u) == 1u && *slot(AFE_BASE + 0x1100u) == 1u);
+        CHECK(*slot(AFE_BASE + 0x1200u) == 0u && *slot(AFE_BASE + 0x1300u) == 0u);
+        for (unsigned i = 0u; i < n_wrs; i++) CHECK(wrs[i].port == 1u && wrs[i].amps == 0u);
+        n_wrs = 0u;
+        rfic_tx_loopback_exit();
+        CHECK(n_wrs > 0u && *slot(BANK1_REG) == 0u);
+        for (unsigned i = 0u; i < n_wrs; i++) CHECK(wrs[i].port == 1u);
+        munmap(blobs, 0x10000u);
+    }
 }
 
 #define SHM_CMD  ((struct l1c_rfc_cmd_shm *)(uintptr_t)L1C_RFC_CMD_ADDR)
@@ -442,8 +567,10 @@ static void oneshot_reset(volatile struct fpvos_l1c_mbox *mb, uint32_t mask, int
     reset();
     memset((void *)mb, 0, sizeof *mb);
     memset((void *)(uintptr_t)0x733f8000u, 0, 0x1000u);
-    g_tx_active = g_tx_inited = g_tx_from_sched = 0u;
+    g_tx_active = g_tx_inited = g_tx_from_sched = g_tx_fault = 0u;
+    g_tx_blobs_mask = g_tx_pwr_solved = 0u;
     start(mask, db);
+    solve_n3_tx_pwr();
     g_rx_timer_started = 1;
     *slot(BANK1_REG) = g_fem_rx_b1;
     tx_dac_touched = 0;
@@ -467,8 +594,10 @@ static void test_n3_oneshot(void)
     volatile struct fpvos_l1c_mbox *mb = &box;
     void *shm = mmap((void *)(uintptr_t)0x733f8000u, 0x1000u, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-    CHECK(shm == (void *)(uintptr_t)0x733f8000u);
-    if (shm != (void *)(uintptr_t)0x733f8000u) return;
+    void *blobs = mmap((void *)(uintptr_t)FPVOS_TX_PWR_TABLE_ADDR, 0x10000u, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    CHECK(shm == (void *)(uintptr_t)0x733f8000u && blobs == (void *)(uintptr_t)FPVOS_TX_PWR_TABLE_ADDR);
+    if (shm != (void *)(uintptr_t)0x733f8000u || blobs != (void *)(uintptr_t)FPVOS_TX_PWR_TABLE_ADDR) return;
 
     /* antennas 0 and 1, as tx-cal tunes, and all four; amplifiers on and bypassed: the pins are never zero, so it always plays */
     static const uint32_t masks[2] = { 0x03u, 0x0fu };
@@ -483,9 +612,12 @@ static void test_n3_oneshot(void)
         CHECK(SHM_CMD->status == 1u && SHM_CMD->arm_magic == 0u && mb->tx_fires == 1u && mb->tx_rejects == 0u);
         CHECK(g_tx_active == 1u && *slot(DAC_REG) == 1u && !tx_other_lane);
 
-        /* what the sequencer got: the printed program, with the present receive pins at its end */
+        /* what the sequencer got: authoritative L1C-patched RFIC gain at index 4, and the present receive pins at its end */
         uint32_t on = 0u, n = 0u, prog = 0u;
-        for (uint32_t i = 0u; i < 20u; i++) CHECK(*slot(MDM_SEQ0_SPI + 4u * i) == k_spi[i]);
+        for (uint32_t i = 0u; i < 20u; i++) {
+            const uint32_t want_spi = (i == 4u) ? (0x1700u | g_tx_sol.rfic_tx_gain) : k_spi[i];
+            CHECK(*slot(MDM_SEQ0_SPI + 4u * i) == want_spi);
+        }
         for (uint32_t i = 0u; i < 19u; i++) {
             const uint32_t w = *slot(SEQ_RAM + 4u * i);
             const uint32_t want = i == 0u ? 0x28u : i == 14u ? FPVOS_SCHED_BANK1(rx) : k_desc[i];
@@ -541,7 +673,7 @@ static void test_n3_oneshot(void)
     tx_force_safe_off();
     CHECK(!g_tx_active && *slot(DAC_REG) == 0u && *slot(BANK1_REG) == g_fem_rx_b1 && *slot(MDM_SEQ0_CTRL + 0x10u) == 0u);
 
-    /* refusals */
+    /* refusals: N3 program rules, SPI rules, and unified calibrated TX power/thermal/duty gates */
     oneshot_reset(mb, 0x03u, 45);
     arm(1u);
     SHM_CMD->desc_words[10] += 6000u; /* longer than what is sent */
@@ -556,10 +688,31 @@ static void test_n3_oneshot(void)
     SHM_TD[12] = 0u; /* no rate */
     check_refused(mb, 0xe000002bu);
     arm(1u);
-    SHM_CMD->spi_words[7] = 0x1680u; /* a gain above the limit */
+    SHM_CMD->spi_words[7] = 0x1680u; /* illegal bias word */
     check_refused(mb, 0xe000002au);
     arm(0u); /* a dry run must switch nothing */
     check_refused(mb, 0xe000002bu);
+
+    /* Refused if TX power solver has not run */
+    g_tx_pwr_solved = 0u;
+    arm(1u);
+    check_refused(mb, 0xe000002au);
+
+    /* Refused on SCP PA thermal cutoff (>= 85 C) */
+    oneshot_reset(mb, 0x03u, 45);
+    set_scp_temps(86, 40, 600);
+    tx_read_scp_temps();
+    arm(1u);
+    check_refused(mb, 0xe000002au);
+
+    /* Refused on 50% sliding-window duty-cycle limit */
+    oneshot_reset(mb, 0x03u, 45);
+    g_tx_duty.sum_ticks = FPVOS_TX_DUTY_MAX_TICKS;
+    arm(1u);
+    check_refused(mb, 0xe000002au);
+    CHECK(g_tx_duty_rejects == 1u);
+
+    munmap(blobs, 0x10000u);
     munmap(shm, 0x1000u);
 }
 
@@ -597,8 +750,10 @@ static void test_n3_watchdog(void)
     struct fpvos_sched *sc = SCHED_SHM;
     void *shm = mmap((void *)(uintptr_t)0x733f8000u, 0x1000u, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-    CHECK(shm == (void *)(uintptr_t)0x733f8000u);
-    if (shm != (void *)(uintptr_t)0x733f8000u) return;
+    void *blobs = mmap((void *)(uintptr_t)FPVOS_TX_PWR_TABLE_ADDR, 0x10000u, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    CHECK(shm == (void *)(uintptr_t)0x733f8000u && blobs == (void *)(uintptr_t)FPVOS_TX_PWR_TABLE_ADDR);
+    if (shm != (void *)(uintptr_t)0x733f8000u || blobs != (void *)(uintptr_t)FPVOS_TX_PWR_TABLE_ADDR) return;
 
     /* 0: nothing on the air, 1: the program still waits to switch the amplifier on, 2: it is on */
     for (uint32_t at = 0u; at < 3u; at++) {
@@ -660,6 +815,7 @@ static void test_n3_watchdog(void)
             CHECK(sc->enable == (n ? FPVOS_SCHED_MAGIC : 0u));
         }
     }
+    munmap(blobs, 0x10000u);
     munmap(shm, 0x1000u);
 }
 #endif
@@ -683,7 +839,7 @@ int main(void)
 #ifdef S2_BOARD_N3
     test_amplifiers();
     test_bypass_trim();
-#ifdef N3_TX_LIVE
+#ifdef N3_TEST_TX
     test_n3_tx();
     test_n3_oneshot();
     test_n3_watchdog();

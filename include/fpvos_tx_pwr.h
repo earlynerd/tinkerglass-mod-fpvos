@@ -48,6 +48,18 @@
 #define FPVOS_TX_SCP_TEMP_DIE     0x61000714u
 #endif
 
+#ifdef TG_S2DSP_TXDFE_5G_LANE
+#define FPVOS_TX_LANE_BASE        ((uint8_t)TG_S2DSP_TXDFE_5G_LANE)
+#else
+#define FPVOS_TX_LANE_BASE        2u
+#endif
+#if (defined(TG_S2DSP_BOARD_N3) && TG_S2DSP_BOARD_N3) || defined(S2_BOARD_N3)
+#define FPVOS_TX_BOARD_N3         1u
+#else
+#define FPVOS_TX_BOARD_N3         0u
+#endif
+#define FPVOS_TX_ANT_MAX          (FPVOS_TX_BOARD_N3 ? 1u : 3u)
+
 #define FPVOS_TX_PWR_HDR_OFF      0x0160u /* SDRH + table header bytes in pwr.bin before block 0 */
 #define FPVOS_TX_PWR_BLOCK_BYTES  8192u   /* 1 active regulatory region block */
 #define FPVOS_TX_RFNV_BYTES       10240u  /* rf_nvram.bin payload size */
@@ -361,15 +373,16 @@ static inline void fpvos_tx_pwr_solve(const struct fpvos_tx_pwr_query *q,
     uint32_t rej = 0u;
     if (blob_valid_mask != 0x07u || !pwr || !rfnv || !amt) rej |= FPVOS_TX_REJ_BLOBS_INVALID;
 
-    /* 1. Antenna mapping: 5.8 GHz TX ONLY on ANT0..3 (RFIC1 Ch0/Ch1, Lanes 2/3). */
-    if (q->ant_idx > 3u) {
+    /* 1. Antenna mapping: 5.8 GHz TX ONLY on ANT0..3 (G3: RFIC1 Ch0/Ch1, Lanes 2/3)
+     *    or ANT0..1 (N3: RFIC on SPI1 Ch0/Ch1, Lanes 0/1; no Bank 2 SPDT). */
+    if (q->ant_idx > FPVOS_TX_ANT_MAX) {
         out->reject_mask = rej | FPVOS_TX_REJ_BAD_ANT;
         return;
     }
     uint8_t ch = (uint8_t)(q->ant_idx & 1u);
-    out->tx_lane   = (uint8_t)(2u + ch);
+    out->tx_lane   = (uint8_t)(FPVOS_TX_LANE_BASE + ch);
     out->fem_tx_b1 = (ch == 0u) ? 0x14u : 0xa0u;
-    out->spdt_b2   = (q->ant_idx < 2u) ? 0x02u : 0x01u;
+    out->spdt_b2   = FPVOS_TX_BOARD_N3 ? 0u : ((q->ant_idx < 2u) ? 0x02u : 0x01u);
 
     /* 2. Frequency -> Band 3/4/5 (5470..5924 MHz). */
     uint32_t f_mhz = (q->freq_khz + 500u) / 1000u;

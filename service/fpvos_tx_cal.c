@@ -118,9 +118,9 @@ static int lb_burst_measure(uint8_t lane, uint8_t tx_gain, int fast_ret,
         if (s2_bridge_read_shm(base + (uint32_t)off, rx_buf + off, chunk, 2000) != 0) return -1;
     }
 
-    /* Single-tone coherent DFT at +f and -f on RFIC1 ch0 (slot 0 of 2-ant 16-bit 0x0c). */
+    /* Single-tone coherent DFT at +f and -f on the TX RFIC's ch0/ch1 slot of the 2-ant 16-bit pair. */
     const int16_t *iq = (const int16_t *)(const void *)rx_buf;
-    const uint32_t slot = (lane == 3u) ? 2u : 0u;
+    const uint32_t slot = (lane == (uint8_t)(TG_S2DSP_TXDFE_5G_LANE + 1u)) ? 2u : 0u;
     const double w_step = 2.0 * TXCAL_PI * ((double)cw_khz * 1000.0) / TXCAL_FS_HZ;
     const double cd = cos(w_step), sd = sin(w_step);
     double c = 1.0, s = 0.0;
@@ -177,7 +177,7 @@ static int lb_burst_measure(uint8_t lane, uint8_t tx_gain, int fast_ret,
 }
 
 int fpvos_tx_cal_run(uint8_t lane, int32_t rx_gain_db, int verbose, fpvos_tx_cal_result *out) {
-    if (lane != 2u) return -1;
+    if (lane != (uint8_t)TG_S2DSP_TXDFE_5G_LANE) return -1;
     uint8_t *rx_buf = malloc(TXCAL_MEAS_FRAMES * 8u);
     if (!rx_buf) return -1;
 
@@ -367,7 +367,10 @@ int cmd_tx_safe(int argc, char **argv) {
     const char *reg_str = "auto";
     double cap_dbm = 12.5, req_dbm = 10.0;
     uint32_t freq_khz = 5839000u;
-    uint8_t ant = 2u, mode = 2u, mimo = 0u;
+    const uint8_t tx_lane = (uint8_t)TG_S2DSP_TXDFE_5G_LANE;
+    const uint8_t tx_ant_def = TG_S2DSP_BOARD_N3 ? 0u : 2u;
+    const uint8_t tx_ant_cnt = TG_S2DSP_BOARD_N3 ? 2u : 4u;
+    uint8_t ant = tx_ant_def, mode = 2u, mimo = 0u;
     int32_t rx_gain = 0;
 
     for (int i = 2; i < argc; i++) {
@@ -421,9 +424,9 @@ int cmd_tx_safe(int argc, char **argv) {
         rc = (tlm.reject_mask == 0u) ? 0 : 1;
     } else if (!strcmp(sub, "cal")) {
         s2_rx_stats rst;
-        if (s2_bridge_tune_5g(freq_khz / 1000u, 0x04u, &rst, 5000) == 0) {
+        if (s2_bridge_tune_5g(freq_khz / 1000u, 1u << tx_lane, &rst, 5000) == 0) {
             fpvos_tx_cal_result cres;
-            rc = fpvos_tx_cal_run(2u, rx_gain, 1, &cres);
+            rc = fpvos_tx_cal_run(tx_lane, rx_gain, 1, &cres);
         }
     } else {
         /* Full zero-emission dry-run audit (PA strictly disarmed: 0x5200c814 == 0x00). */
@@ -441,25 +444,25 @@ int cmd_tx_safe(int argc, char **argv) {
         /* Forbidden-channel 0x9c lockout */
         const uint32_t forb[2] = { 5725000u, 5845000u };
         for (int k = 0; k < 2; k++) {
-            (void)s2_bridge_tx_pwr_set(forb[k], 2u, 2u, 0u, 0u, 20, 0u, 1, &tlm, 2000);
+            (void)s2_bridge_tx_pwr_set(forb[k], tx_ant_def, 2u, 0u, 0u, 20, 0u, 1, &tlm, 2000);
             int ok = (tlm.reject_mask & FPVOS_TX_REJ_FORBIDDEN_CH) != 0u;
             printf("[audit 2/5] %s forbidden f=%u -> rej=0x%x\n", ok ? "PASS" : "FAIL", forb[k], tlm.reject_mask);
             if (!ok) errs++;
         }
 
-        /* RX-only ANT4 & out-of-band 5400 MHz lockout */
-        (void)s2_bridge_tx_pwr_set(5800000u, 4u, 2u, 0u, 0u, 20, 0u, 1, &tlm, 2000);
+        /* RX-only antenna & out-of-band 5400 MHz lockout */
+        (void)s2_bridge_tx_pwr_set(5800000u, tx_ant_cnt, 2u, 0u, 0u, 20, 0u, 1, &tlm, 2000);
         int ok3a = (tlm.reject_mask & FPVOS_TX_REJ_BAD_ANT) != 0u;
-        (void)s2_bridge_tx_pwr_set(5400000u, 2u, 2u, 0u, 0u, 20, 0u, 1, &tlm, 2000);
+        (void)s2_bridge_tx_pwr_set(5400000u, tx_ant_def, 2u, 0u, 0u, 20, 0u, 1, &tlm, 2000);
         int ok3b = (tlm.reject_mask & FPVOS_TX_REJ_BAD_FREQ) != 0u;
-        printf("[audit 3/5] %s topology/band gates (ANT4=%d OOB=%d)\n",
-               (ok3a && ok3b) ? "PASS" : "FAIL", ok3a, ok3b);
+        printf("[audit 3/5] %s topology/band gates (ANT%u=%d OOB=%d)\n",
+               (ok3a && ok3b) ? "PASS" : "FAIL", (unsigned)tx_ant_cnt, ok3a, ok3b);
         if (!ok3a || !ok3b) errs++;
 
-        /* 4-antenna x 3-channel solver matrix */
+        /* TX-antenna x 3-channel solver matrix */
         const uint32_t freqs[3] = { 5745000u, 5800000u, 5839000u };
         for (int fi = 0; fi < 3; fi++) {
-            for (uint8_t a = 0u; a < 4u; a++) {
+            for (uint8_t a = 0u; a < tx_ant_cnt; a++) {
                 (void)s2_bridge_tx_pwr_set(freqs[fi], a, 2u, 0u, 0u, 20, 0u, 1, &tlm, 2000);
                 print_tlm_solve("[audit 4/5]", freqs[fi], a, 10.0, &tlm);
                 if (tlm.reject_mask != 0u) errs++;
@@ -469,8 +472,8 @@ int cmd_tx_safe(int argc, char **argv) {
         /* Zero-emission PA-OFF internal TX->RX loopback IQMC + LO-leakage calibration */
         s2_rx_stats rst;
         fpvos_tx_cal_result cres;
-        int ok5 = (s2_bridge_tune_5g(5839u, 0x04u, &rst, 5000) == 0 &&
-                   fpvos_tx_cal_run(2u, rx_gain, 1, &cres) == 0 &&
+        int ok5 = (s2_bridge_tune_5g(5839u, 1u << tx_lane, &rst, 5000) == 0 &&
+                   fpvos_tx_cal_run(tx_lane, rx_gain, 1, &cres) == 0 &&
                    cres.irr_after_db > 35.0);
         printf("[audit 5/5] %s PA-OFF loopback TX cal (IRR %.1f->%.1f dB, LO %.1f->%.1f dBc)\n",
                ok5 ? "PASS" : "FAIL", cres.irr_before_db, cres.irr_after_db,
