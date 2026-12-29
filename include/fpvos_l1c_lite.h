@@ -24,6 +24,9 @@
 #define FPVOS_L1C_TX_TLM_LOCAL      0x20000100u
 #define FPVOS_L1C_TX_TLM_GLOBAL     0x71200100u
 #define FPVOS_L1C_HOP_GLOBAL        0x71200180u
+#define FPVOS_L1C_TEMP_MAGIC        0x31504d54u /* 'TMP1' */
+#define FPVOS_L1C_TEMP_LOCAL        0x200001c0u
+#define FPVOS_L1C_TEMP_GLOBAL       0x712001c0u
 
 /* Band 4 (5.8 GHz) LO bounds (5470..5970 MHz, covering all Band-4 fpvOS channels). */
 #define FPVOS_L1C_BAND4_NF_MIN      0x08ecu     /* 5470.5 MHz (nf = freq_mhz - 3186) */
@@ -193,6 +196,24 @@ struct fpvos_l1c_hop {
     uint32_t late;          /* +0x18: and how long after `at` it began */
     uint32_t skipped;       /* +0x1c: replies left out for it */
 };
+/* AP -> L1C lock-free live thermal mailbox at L1C DTCM 0x200001c0 (AP global 0x712001c0).
+ * AP polls Sparrow2 SARADC at 20 Hz, updates each sensor's conversion counter ONLY when a
+ * hardware conversion completes, executes DSB, and publishes magic. L1C verifies magic,
+ * per-sensor advancing counters (1 s freshness watchdog), and plausible bounds. */
+struct fpvos_l1c_temp {
+    uint32_t magic;         /* +0x00: FPVOS_L1C_TEMP_MAGIC ('TMP1') */
+    uint32_t pa0_seq;       /* +0x04: PA0 conversion counter (bumped only on HW EOC) */
+    uint32_t pa1_seq;       /* +0x08: PA1 conversion counter (bumped only on HW EOC) */
+    uint32_t die_seq;       /* +0x0c: SoC TSEN conversion counter */
+    int32_t  pa_ch0_c;      /* +0x10: PA0 thermistor (deg C, or fault sentinel) */
+    int32_t  pa_ch1_c;      /* +0x14: PA1 thermistor (deg C, or fault sentinel) */
+    int32_t  soc_die_d10;   /* +0x18: averaged 5x SoC TSEN (0.1 deg C) */
+    uint32_t saradc_stat;   /* +0x1c: +0x50[15:0] | (+0x44[11:0]<<16) | (way<<28) */
+    uint16_t adc_raw[12];   /* +0x20..+0x37: live raw 10-bit external SARADC ch 0..11 */
+    uint16_t tsen_raw[4];   /* +0x38..+0x3f: live raw 10-bit TSEN ch 12..15 */
+};
+_Static_assert(sizeof(struct fpvos_l1c_temp) == 64u, "l1c_temp size");
+
 /* Whether a reply that is `burst` ticks long would still be on the air at `at` */
 static inline int fpvos_l1c_hop_cuts(uint32_t at, uint32_t tx, uint32_t burst) {
     return fpvos_sched_sub(at, (tx + burst) % FPVOS_SCHED_WRAP) >= FPVOS_SCHED_WRAP / 2u;

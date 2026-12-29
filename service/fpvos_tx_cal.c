@@ -356,7 +356,7 @@ static void print_tlm_solve(const char *tag, uint32_t freq_khz, uint8_t ant, dou
     int8_t pa1    = (int8_t)((t->temps_word >> 8) & 0xffu);
     int16_t die   = (int16_t)((t->temps_word >> 16) & 0xffffu);
     printf("%s f=%u ant=%u req=%+.1f | rej=0x%x(%s) | cap=%+.1f eff=%+.1f off=%+.2f amt=%+.1f calT=%dC tcomp=%+.1f | "
-           "idx=%2u rfic=0x%02x dig=0x%02x res=(%02x,%02x) | SCP(PA0=%dC PA1=%dC Die=%.1fC)\n",
+           "idx=%2u rfic=0x%02x dig=0x%02x res=(%02x,%02x) | THERM(PA0=%dC PA1=%dC Die=%.1fC)\n",
            tag, freq_khz, ant, req_dbm, t->reject_mask, rbuf,
            0.5 * regcap, 0.5 * efftgt, 0.25 * antoff, 0.5 * amttrm, calt, 0.5 * tcomp,
            idx, rfic, dgain, res45, res41, pa0, pa1, 0.1 * die);
@@ -437,8 +437,17 @@ int cmd_tx_safe(int argc, char **argv) {
         int8_t pa1 = (int8_t)((tlm.temps_word >> 8) & 0xffu);
         int16_t die = (int16_t)((tlm.temps_word >> 16) & 0xffffu);
         int ok1 = (tlm.valid_mask == 0x07u && (tlm.temp_flags & 1u) != 0u && (tlm.temp_flags & 4u) == 0u);
-        printf("[audit 1/5] %s blobs=0x%x crc=0x%08x SCP(PA0=%dC PA1=%dC Die=%.1fC valid=%u)\n",
+        printf("[audit 1/5] %s blobs=0x%x crc=0x%08x SARADC(PA0=%dC PA1=%dC Die=%.1fC valid=%u)\n",
                ok1 ? "PASS" : "FAIL", tlm.valid_mask, tlm.blob_crc, pa0, pa1, 0.1 * die, tlm.temp_flags & 1u);
+        struct fpvos_l1c_temp tmbox;
+        if (s2_bridge_read_shm(FPVOS_L1C_TEMP_GLOBAL, &tmbox, sizeof tmbox, 1000) == 0) {
+            printf("  mbox: magic=0x%08x seq=(%u,%u,%u) stat=0x%08x ch0..11(raw)=[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u] tsen=[%u,%u,%u,%u]\n",
+                   tmbox.magic, tmbox.pa0_seq, tmbox.pa1_seq, tmbox.die_seq, tmbox.saradc_stat,
+                   tmbox.adc_raw[0], tmbox.adc_raw[1], tmbox.adc_raw[2], tmbox.adc_raw[3],
+                   tmbox.adc_raw[4], tmbox.adc_raw[5], tmbox.adc_raw[6], tmbox.adc_raw[7],
+                   tmbox.adc_raw[8], tmbox.adc_raw[9], tmbox.adc_raw[10], tmbox.adc_raw[11],
+                   tmbox.tsen_raw[0], tmbox.tsen_raw[1], tmbox.tsen_raw[2], tmbox.tsen_raw[3]);
+        }
         if (!ok1) errs++;
 
         /* Forbidden-channel 0x9c lockout */

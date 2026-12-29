@@ -421,21 +421,29 @@ static void stage_synthetic_tx_blobs(void)
     }
 }
 
-static void set_scp_temps(int16_t pa0, int16_t pa1, int16_t die_d10)
+static uint32_t g_test_temp_seq;
+
+static void set_l1c_temps(int16_t pa0, int16_t pa1, int16_t die_d10)
 {
-    *slot(FPVOS_TX_SCP_TEMP_PA0) = (uint32_t)(uint16_t)pa0;
-    *slot(FPVOS_TX_SCP_TEMP_PA1) = (uint32_t)(uint16_t)pa1;
-    *slot(FPVOS_TX_SCP_TEMP_DIE) = (uint32_t)(uint16_t)die_d10;
+    uint32_t s = ++g_test_temp_seq;
+    *slot(FPVOS_L1C_TEMP_LOCAL + 0x00u) = FPVOS_L1C_TEMP_MAGIC;
+    *slot(FPVOS_L1C_TEMP_LOCAL + 0x10u) = (uint32_t)(int32_t)pa0;
+    *slot(FPVOS_L1C_TEMP_LOCAL + 0x14u) = (uint32_t)(int32_t)pa1;
+    *slot(FPVOS_L1C_TEMP_LOCAL + 0x18u) = (uint32_t)(int32_t)die_d10;
+    *slot(FPVOS_L1C_TEMP_LOCAL + 0x04u) = s;
+    *slot(FPVOS_L1C_TEMP_LOCAL + 0x08u) = s;
+    *slot(FPVOS_L1C_TEMP_LOCAL + 0x0cu) = s;
 }
 
 static void solve_n3_tx_pwr(void)
 {
     struct fpvos_l1c_tx_tlm tlm;
     stage_synthetic_tx_blobs();
-    set_scp_temps(35, 35, 450);
+    set_l1c_temps(35, 35, 450);
     g_tx_hot = 0u;
     g_tx_held = 0u;
     g_tx_thermal_ms = 0u;
+    for (int i = 0; i < 3; i++) { g_tx_seq[i] = 0u; g_tx_stale[i] = 0u; }
     g_tx_duty_rejects = 0u;
     fpvos_tx_duty_reset(&g_tx_duty);
     CHECK(tx_pwr_init(FPVOS_TX_REGION_CE, 25, &tlm) == FPVOS_L1C_OK);
@@ -698,10 +706,17 @@ static void test_n3_oneshot(void)
     arm(1u);
     check_refused(mb, 0xe000002au);
 
-    /* Refused on SCP PA thermal cutoff (>= 85 C) */
+    /* Refused on PA thermal cutoff (>= 85 C) */
     oneshot_reset(mb, 0x03u, 45);
-    set_scp_temps(86, 40, 600);
-    tx_read_scp_temps();
+    set_l1c_temps(86, 40, 600);
+    tx_read_temps(0);
+    arm(1u);
+    check_refused(mb, 0xe000002au);
+
+    /* Refused if AP thermal mailbox goes stale (10 x 100 ms ticks without seq advance) */
+    oneshot_reset(mb, 0x03u, 45);
+    for (int st = 0; st < 10; st++) tx_read_temps(1);
+    CHECK(g_tx_temps.valid == 0u && g_tx_temps.cutoff == 1u);
     arm(1u);
     check_refused(mb, 0xe000002au);
 
@@ -762,11 +777,12 @@ static void test_n3_watchdog(void)
 
         /* fed: never trips */
         for (uint32_t ms = 0u; ms < 1000u; ms++) {
-            if (ms % 50u == 0u) sc->heartbeat++;
+            if (ms % 50u == 0u) { sc->heartbeat++; set_l1c_temps(35, 35, 450); }
             tx_on_1khz_tick(mb, NULL);
         }
         CHECK(sc->enable == FPVOS_SCHED_MAGIC && sc->wd_trips == 0u && mb->tx_wd_trips == 0u);
         sc->heartbeat++;
+        set_l1c_temps(35, 35, 450);
         tx_on_1khz_tick(mb, NULL);
 
         for (uint32_t ms = 0u; ms < FPVOS_SCHED_HB_MAX; ms++) tx_on_1khz_tick(mb, NULL);
@@ -787,6 +803,7 @@ static void test_n3_watchdog(void)
         /* and it stays so, with replies ready and their time come */
         const uint32_t fires = sc->fires;
         for (uint32_t ms = 0u; ms < 1000u; ms++) {
+            if (ms % 50u == 0u) set_l1c_temps(35, 35, 450);
             sc->slot[sc->consume_seq & 1u].seq = sc->consume_seq;
             sc->slot[sc->consume_seq & 1u].state = FPVOS_SLOT_READY;
             TIMER(PLAY_AT + ms * FPVOS_SCHED_TICKS_SF);
@@ -807,6 +824,8 @@ static void test_n3_watchdog(void)
             sc->enable = FPVOS_SCHED_MAGIC;
             if (n) { /* the program is back */
                 sc->heartbeat++;
+                set_l1c_temps(35, 35, 450);
+                tx_read_temps(0);
                 tx_on_1khz_tick(mb, NULL);
             }
             tx_poll_sched(mb, &hop);

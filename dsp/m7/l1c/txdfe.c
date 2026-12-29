@@ -95,15 +95,36 @@ static struct fpvos_tx_cal         g_tx_cal[2]; /* [0]=lane 2 (Ch0), [1]=lane 3 
 static struct fpvos_tx_duty        g_tx_duty;
 static uint32_t                    g_tx_duty_rejects;
 static uint32_t                    g_tx_thermal_ms;
+static uint32_t                    g_tx_seq[3];
+static uint8_t                     g_tx_stale[3];
 static uint8_t                     g_tx_lpf_cap;
 static uint8_t                     g_tx_lb_fem_b1;
 static uint32_t                    g_tx_lpf_mult;
 
-static void tx_read_scp_temps(void)
+static void tx_read_temps(int check_stale)
 {
-    int16_t pa0 = (int16_t)S2_REG16(FPVOS_TX_SCP_TEMP_PA0);
-    int16_t pa1 = (int16_t)S2_REG16(FPVOS_TX_SCP_TEMP_PA1);
-    int16_t die = (int16_t)S2_REG16(FPVOS_TX_SCP_TEMP_DIE);
+    uint32_t magic  = S2_REG32(FPVOS_L1C_TEMP_LOCAL + 0x00u);
+    uint32_t seq[3] = {
+        S2_REG32(FPVOS_L1C_TEMP_LOCAL + 0x04u),
+        S2_REG32(FPVOS_L1C_TEMP_LOCAL + 0x08u),
+        S2_REG32(FPVOS_L1C_TEMP_LOCAL + 0x0cu),
+    };
+    cm7_dmb();
+    int16_t pa0 = (int16_t)(int32_t)S2_REG32(FPVOS_L1C_TEMP_LOCAL + 0x10u);
+    int16_t pa1 = (int16_t)(int32_t)S2_REG32(FPVOS_L1C_TEMP_LOCAL + 0x14u);
+    int16_t die = (int16_t)(int32_t)S2_REG32(FPVOS_L1C_TEMP_LOCAL + 0x18u);
+    int ok = (magic == FPVOS_L1C_TEMP_MAGIC);
+    for (uint32_t i = 0u; i < 3u; i++) {
+        if (seq[i] == 0u) {
+            ok = 0;
+        } else if (seq[i] != g_tx_seq[i]) {
+            g_tx_seq[i]   = seq[i];
+            g_tx_stale[i] = 0u;
+        } else if (check_stale && ++g_tx_stale[i] >= 10u) {
+            ok = 0; /* >1.0 s without fresh HW conversion on sensor i: fail closed */
+        }
+    }
+    if (!ok) pa0 = 0, pa1 = 0, die = 0;
     fpvos_tx_temps_eval(pa0, pa1, die, &g_tx_temps);
     g_tx_hot = fpvos_tx_temps_hold(&g_tx_temps, g_tx_hot);
 }
@@ -173,7 +194,7 @@ static enum fpvos_l1c_status tx_pwr_init(uint32_t region_id, int32_t user_cap_hd
     if (user_cap_hdb < FPVOS_TX_MIN_PWR_HDB) user_cap_hdb = FPVOS_TX_MIN_PWR_HDB;
     if (user_cap_hdb > FPVOS_TX_MAX_CAP_HDB) user_cap_hdb = FPVOS_TX_MAX_CAP_HDB;
     g_tx_user_cap_hdb = user_cap_hdb;
-    tx_read_scp_temps();
+    tx_read_temps(0);
     if (g_tx_blobs_mask != 0x07u) g_tx_pwr_solved = 0u;
     tx_publish_tlm(tlm);
     return (g_tx_blobs_mask == 0x07u) ? FPVOS_L1C_OK : FPVOS_L1C_TX_REJECTED;
@@ -194,7 +215,7 @@ static enum fpvos_l1c_status tx_pwr_set(uint32_t freq_khz, uint32_t packed_q, ui
     const volatile uint8_t *pwr  = (const volatile uint8_t *)(uintptr_t)FPVOS_TX_PWR_TABLE_ADDR;
     const volatile uint8_t *rfnv = (const volatile uint8_t *)(uintptr_t)FPVOS_TX_RF_NVRAM_ADDR;
     const volatile uint8_t *amt  = (const volatile uint8_t *)(uintptr_t)FPVOS_TX_AMT_TABLE_ADDR;
-    tx_read_scp_temps();
+    tx_read_temps(0);
 
     struct fpvos_tx_pwr_solution sol;
     fpvos_tx_pwr_solve(&q, pwr, rfnv, amt, g_tx_blobs_mask,
@@ -235,7 +256,7 @@ static void tx_pwr_recheck_on_retune(uint32_t new_freq_khz, volatile struct fpvo
     const volatile uint8_t *pwr  = (const volatile uint8_t *)(uintptr_t)FPVOS_TX_PWR_TABLE_ADDR;
     const volatile uint8_t *rfnv = (const volatile uint8_t *)(uintptr_t)FPVOS_TX_RF_NVRAM_ADDR;
     const volatile uint8_t *amt  = (const volatile uint8_t *)(uintptr_t)FPVOS_TX_AMT_TABLE_ADDR;
-    tx_read_scp_temps();
+    tx_read_temps(0);
     fpvos_tx_pwr_solve(&g_tx_query, pwr, rfnv, amt, g_tx_blobs_mask,
                        g_tx_user_cap_hdb,
                        &g_tx_temps, &g_tx_sol);
@@ -690,10 +711,10 @@ static void tx_on_1khz_tick(volatile struct fpvos_l1c_mbox *mb,
     /* Advance 100 ms sliding-window duty-cycle guard. */
     fpvos_tx_duty_tick(&g_tx_duty);
 
-    /* 10 Hz live SCP thermal monitor: auto -6 dB throttle (>=80/90 C), hard cutoff (>=85/95 C). */
+    /* 10 Hz live thermal monitor: auto -6 dB throttle (>=80/90 C), hard cutoff (>=85/95 C). */
     if (++g_tx_thermal_ms >= 100u) {
         g_tx_thermal_ms = 0u;
-        tx_read_scp_temps();
+        tx_read_temps(1);
         if (g_tx_pwr_solved) {
             const volatile uint8_t *pwr  = (const volatile uint8_t *)(uintptr_t)FPVOS_TX_PWR_TABLE_ADDR;
             const volatile uint8_t *rfnv = (const volatile uint8_t *)(uintptr_t)FPVOS_TX_RF_NVRAM_ADDR;
@@ -808,6 +829,7 @@ static void tx_poll_oneshot(volatile struct fpvos_l1c_mbox *mb)
 #endif
 
     int tx = (cmd->txdfe_en == 1u);
+    int live_rfc = tx || !fpvos_sched_n3_quiet(spi_copy, scnt, desc_copy, dcnt);
     uint32_t b_ticks = 0u;
     const volatile uint32_t *td = (const volatile uint32_t *)(uintptr_t)L1C_TXDFE_DESC_ADDR;
 #if defined(S2_BOARD_N3)
@@ -825,10 +847,13 @@ static void tx_poll_oneshot(volatile struct fpvos_l1c_mbox *mb)
     if (tx) {
         uint32_t n_syms = (td[1] >> 14) & 0x3ffu;
         b_ticks = ((n_syms + 1u) << 13) + TXDFE_TAIL_TICKS_V;
+    } else if (live_rfc) {
+        /* Live RFC splice without TXDFE samples (e.g. tx-cal --no-txdfe): still guard PA/thermal/duty. */
+        b_ticks = FPVOS_L1C_MAX_BURST_TICKS;
     }
 #endif
-    if (tx) {
-        /* Strict stock calibration + SCP thermal + duty-cycle + cold-switching gate. */
+    if (live_rfc) {
+        /* Strict stock calibration + live thermal + duty-cycle + cold-switching gate. */
         if (g_tx_blobs_mask != 0x07u || !g_tx_pwr_solved || g_tx_sol.reject_mask != 0u ||
             g_tx_temps.cutoff || !fpvos_tx_duty_allow(&g_tx_duty, b_ticks, FPVOS_TX_DUTY_MAX_TICKS)) {
             if (!fpvos_tx_duty_allow(&g_tx_duty, b_ticks, FPVOS_TX_DUTY_MAX_TICKS)) g_tx_duty_rejects++;
@@ -850,7 +875,7 @@ static void tx_poll_oneshot(volatile struct fpvos_l1c_mbox *mb)
             return;
         }
         fpvos_tx_duty_record(&g_tx_duty, b_ticks);
-        cmd->txdfe_widx = txdfe2_submit(td);
+        if (tx) cmd->txdfe_widx = txdfe2_submit(td);
     }
 
     uint32_t exec_bb = bb_timer_read();

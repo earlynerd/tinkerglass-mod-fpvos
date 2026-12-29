@@ -212,6 +212,8 @@
     "scp_temp_pa0_addr": 1627391296,
     "scp_temp_pa1_addr": 1627391300,
     "scp_temp_die_addr": 1627391764,
+    "saradc_base": 1208246272,
+    "otp_adc_trim_addr": 1627394050,
     "tx_pwr_default_cap_hdb": 25,
     "tx_pwr_max_cap_hdb": 62,
     "tx_duty_window_ms": 100,
