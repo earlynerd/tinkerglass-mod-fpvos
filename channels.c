@@ -20,6 +20,7 @@
 #include "fpvos_channels.h"
 #include "fpvos_session.h"
 #include "fpvos_video.h"
+#include "preload/fpvos_paths.h"
 #include "tg_contract.h"
 #include "tg_fpvos_contract.h"
 #include "tg_status.h"
@@ -27,6 +28,7 @@
 #include "tgc.h"
 
 #define STOP_WAIT_S 60
+#define NOTE_WAIT_S 5
 #define FPVOS_ROWS  20 /* in a list for the air unit, at most */
 _Static_assert(FPVOS_ROWS >= FPVOS_VIDEOS && FPVOS_ROWS >= FPVOS_AIR_LEVELS, "they fit");
 
@@ -211,6 +213,17 @@ static int video(tg_ui *ui, const char *run) {
     }
 }
 
+/* Pairing is answering the air unit: without transmit, only say so. The row is in mod.json, the same for all goggles. */
+static void refuse_pairing(tg_ui *ui) {
+    (void)tg_ui_load_palette(ui);
+    tg_ui_message(ui, "Pairing is not available", "fpvOS does not transmit on these goggles yet");
+    tg_ui_present(ui);
+    for (int i = 0; i < NOTE_WAIT_S * 10; i++) {
+        const int k = tg_ui_key(ui, 100);
+        if (k == TG_UI_BACK || k == TG_UI_EXIT) return;
+    }
+}
+
 /* End the running session: 0 once it has given the radio back. */
 static int stop_session(tg_ui *ui) {
     if (!runs()) return 0;
@@ -249,7 +262,8 @@ int main(int argc, char **argv) {
             tg_ui_close(ui);
             return rc;
         }
-        what = pair ? DO_PAIR : list(ui, &ch);
+        if (pair && !TG_S2DSP_TX_LIVE) refuse_pairing(ui), what = DO_NOTHING;
+        else what = pair ? DO_PAIR : list(ui, &ch);
         if (what == DO_PAIR && stop_session(ui) != 0) what = DO_NOTHING;
         tg_ui_close(ui);
         if (what == DO_NOTHING) return 0;
@@ -261,6 +275,8 @@ int main(int argc, char **argv) {
             if (runs()) return 0; /* the session takes it up */
         }
     }
-    execl(TG_PATH_CURRENT "/mods/fpvos/bin/fpvos_view", "fpvos_view", "session", what == DO_PAIR ? "--pair" : (char *)NULL, (char *)NULL);
+    char mod[256], bin[300];
+    snprintf(mod, sizeof mod, "%s/mods/fpvos", fpvos_current_dir());
+    execl(fpvos_view_bin(bin, sizeof bin, mod), "fpvos_view", "session", what == DO_PAIR ? "--pair" : (char *)NULL, (char *)NULL);
     return 127;
 }

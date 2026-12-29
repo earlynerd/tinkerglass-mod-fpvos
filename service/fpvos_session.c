@@ -368,14 +368,18 @@ static pid_t child_start(const char *assets, int channel, int pair, const ar8030
     snprintf(a, sizeof a, "--assets=%s", assets);
     snprintf(c, sizeof c, "--channel=%d", channel);
     snprintf(w, sizeof w, "--width=auto:%d", fpvos_setting_width());
-    /* All four antennas, at every width */
-    char *argv[11] = { (char *)"fpvos_view", (char *)"join", (char *)"--session", a, c, (char *)"--live-tx", w, (char *)"--quad" };
-    int n = 8;
+    /* All four antennas, at every width. No transmit while the contract has it off. */
+    char *argv[12] = { (char *)"fpvos_view", (char *)"join", (char *)"--session", a, c };
+    int n = 5;
+    if (TG_S2DSP_TX_LIVE) argv[n++] = (char *)"--live-tx";
+    argv[n++] = w;
+    argv[n++] = (char *)"--quad";
     if (mode) {
         snprintf(v, sizeof v, "--video=%ux%u@%u", mode->width, mode->height, mode->fps);
         argv[n++] = v;
     }
     if (pair) argv[n++] = (char *)"--bind";
+    argv[n] = NULL;
     fflush(stdout);
     const pid_t parent = getpid(), pid = fork();
     if (pid == 0) {

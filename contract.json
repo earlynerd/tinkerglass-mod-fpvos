@@ -1,5 +1,9 @@
 {
   "$comment": "fpvOS mod contract: Sparrow2 DSP memory map landmarks, AR8030 OFDM/LDPC geometry, Open8030 framing constants, and run-directory filenames. Regenerate gen/tg_fpvos_contract.h via tinkerglass `./tg dev pack` or `./tg dev build`.",
+  "paths": {
+    "$comment": "fpvos_view as preload/guard.c and channels.c start it. Relative: in the mod's directory. N3 (zv300, flat backend): the flat /vendor file, as /data is not executable there.",
+    "view_bin": { "zv902": "bin/fpvos_view", "zv300": "/vendor/tg_fpvos_fpvos_view" }
+  },
   "fpvos": {
     "log_file": "fpvos.log",
     "lock_file": "view.lock",
@@ -78,8 +82,14 @@
     "osd_cols": 53,
     "osd_rows": 20
   },
+  "stock_menu": {
+    "$comment": "DJI's Select Aircraft menu in dji_glasses: the UI build the offset is for (01.00.1600 and 01.00.0900), and the setter's GOT slot relative to the tile class vtable.",
+    "build": { "zv902": "38460", "zv300": "29024" },
+    "set_got": { "zv902": 179072, "zv300": 1189392 }
+  },
   "osd_ui": {
     "$comment": "DJI's own DisplayPort OSD in dji_glasses (fw 01.00.1600): fields of the event DisplayPortProcess (libapp_util.so) takes, and of the UI objects (libew_gls.so) the preload reads.",
+    "enabled": { "zv902": 1, "zv300": 1 },
     "socket_file": "osd.sock",
     "event_seq": 12,
     "event_len": 16,
@@ -122,10 +132,14 @@
     "l1c_assert_info_shm": 1627391208,
     "txdfe_irq_sts_mmio": 1376256028,
     "rfic_tx_5g_spi_port": 1,
-    "rfic_rx_5g_spi_port": 0,
-    "txdfe_5g_lane": 2,
-    "txdfe_5g_mmio": 1376284672,
+    "rfic_rx_5g_spi_port": { "zv902": 0, "zv300": 1 },
+    "tx_live": { "zv902": 1, "zv300": 0 },
+    "fem_5g_tx": { "zv902": 87, "zv300": 20 },
+    "fem_5g_rx": 75,
+    "txdfe_5g_lane": { "zv902": 2, "zv300": 0 },
+    "txdfe_5g_mmio": { "zv902": 1376284672, "zv300": 1376260096 },
     "txdfe_5g_widx_axi": 1897971080,
+    "afe_tx_5g_mmio": { "zv902": 1208325632, "zv300": 1208325120 },
     "txdfe_tail_ticks": 8192,
     "fiq_ring_base": 1932001280,
     "fiq_ring_slots": 4,
@@ -176,6 +190,8 @@
     "rxdfe_door2_lane_stride": 179200,
     "rxdfe_door2_ring_words": 44800,
     "rxdfe_door2_blocks": 4,
+    "lk_quiet_ms": { "zv902": 20, "zv300": 3 },
+    "board_n3": { "zv902": 0, "zv300": 1 },
     "pwr_table_shm_base": 1929379840,
     "pwr_table_hdr_off": 352,
     "pwr_table_block_bytes": 8192,

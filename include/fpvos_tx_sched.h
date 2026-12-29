@@ -257,6 +257,85 @@ static inline int fpvos_sched_spi_safe(const uint32_t *spi, uint32_t n) {
     return fpvos_sched_spi_safe_ex(spi, n, FPVOS_SCHED_TX_GAIN_MAX);
 }
 
+/* The N3's own rule for a live program, besides fpvos_sched_spi_safe(): its amplifier pins (GPIO bank 1) may only go from
+ * receive to the one transmit pattern and back, and stay there no longer than the burst; no other pin, no MIPI front end, no
+ * other lane, chip or chain. The FIFO is played whole and in order: TX on before the pins, TX off before they go back, with
+ * a wait of at least FPVOS_SCHED_SPI_WORD_TICKS a word in between for the SPI words to land, so the amplifiers do not switch
+ * under a transmitting chip. No gate word after TX off. One end mark, after all of it, and only waits behind it: the
+ * sequencer may stop there. */
+#define FPVOS_SCHED_BANK1(v)       (0x29000001u | ((uint32_t)(v) << 16))
+#define FPVOS_SCHED_N3_BURST_MAX   245760u
+#define FPVOS_SCHED_N3_ON_EXTRA    4096u /* the gate's lead and tail */
+#define FPVOS_SCHED_SPI_WORD_TICKS 72u   /* = AR8030_S2_RFC_SPI_WORD_TICKS */
+#define FPVOS_SCHED_N3_SETTLE_MAX  4608u /* 64 words: longest wait between TX off and the pins' return */
+
+/* How long the N3's lane plays a TXDFE descriptor (words 1 and 12; ar8030_s2_build_txdfe_desc(), ar8030_s2_txdfe_rate()),
+ * without its tail, in 122.88 MHz ticks: its symbols of 1024 samples and the flush. Word 12 is the resampler's ratio, 2^29 at
+ * 247 / 16 MS/s. 0 for a ratio outside the transmitter's own range. */
+#define FPVOS_TXDFE_RATIO_MAX 0x20000000u
+#define FPVOS_TXDFE_RATIO_MIN 0x08000000u
+static inline uint32_t fpvos_txdfe_play_ticks(uint32_t d1, uint32_t d12) {
+    if (d12 < FPVOS_TXDFE_RATIO_MIN || d12 > FPVOS_TXDFE_RATIO_MAX) return 0u;
+    /* 1024 * 122.88 * 16 / 247 = 8150.8 ticks a symbol at 2^29; both sides scaled by 2^-13 to stay within 32 bits */
+    return (((d1 >> 14) & 0x3ffu) + 1u) * (8151u * 65536u / (d12 >> 13));
+}
+
+static inline int fpvos_sched_n3_safe(const uint32_t *spi, uint32_t sc, const uint32_t *desc, uint32_t dc, uint32_t lane,
+                                      uint32_t port, uint32_t fem_tx, uint32_t fem_rx, uint32_t burst) {
+    uint32_t on = 0u, restored = 0u, n_spi = 0u, fifo = 0u, ticks = 0u, ended = 0u, need = 0u, settle = 0u;
+    if (burst > FPVOS_SCHED_N3_BURST_MAX) return 0;
+    for (uint32_t i = 0u; i < sc; i++) {
+        if (spi[i] > 0xffffu || spi[i] == 0x3807u) return 0;
+    }
+    for (uint32_t i = 0u; i < dc; i++) {
+        uint32_t w = desc[i], hi = w & 0xffff0000u;
+        if (i >= FPVOS_SCHED_WAIT_IDX && i < FPVOS_SCHED_WAIT_IDX + FPVOS_SCHED_WAIT_WORDS && hi != 0u) return 0; /* these get patched */
+        if (i == 0u && (w == 0x383c0028u || w == 0x28u)) continue;
+        if (ended && hi != 0u) return 0;
+        if (w == 0x10000000u) {
+            if (on || !restored || n_spi != 2u) return 0;
+            ended = 1u;
+        } else if (hi == 0u) {
+            if (on && n_spi == 2u) settle += w; /* TX off is out, the pins not yet back */
+            else if (on) ticks += w;
+        } else if ((w & 0xf8070000u) == 0x90000000u) {
+            uint32_t n = ((w >> 19) & 0x3fu) + 2u;
+            /* the first (TX on) before the pins; the second (TX off) while they still transmit */
+            if (((w >> 25) & 3u) != port || n_spi > 1u || on != n_spi || restored || (w & 0xffffu) != fifo) return 0;
+            if (n_spi == 1u) need = n * FPVOS_SCHED_SPI_WORD_TICKS;
+            fifo += n;
+            n_spi++;
+        } else if (w == FPVOS_SCHED_BANK1(fem_tx)) {
+            if (on || restored || n_spi != 1u) return 0;
+            on = 1u;
+        } else if (w == FPVOS_SCHED_BANK1(fem_rx)) {
+            if (!on || n_spi != 2u || settle < need) return 0;
+            on = 0u;
+            restored = 1u;
+        } else {
+            uint32_t op = hi & ~(0xfu << 18);
+            if (!on || n_spi != 1u || (op != 0x38800000u && op != 0x30010000u && op != 0x30000000u)) return 0;
+            if (((w >> 18) & 0xfu) != (1u << lane)) return 0;
+            ticks += w & 0xffffu;
+        }
+        if (ticks > burst + FPVOS_SCHED_N3_ON_EXTRA || settle > FPVOS_SCHED_N3_SETTLE_MAX) return 0;
+    }
+    return ended && restored && !on && n_spi == 2u && fifo == sc;
+}
+
+/* A program for a dry run: waits and an SPI bank select only. */
+static inline int fpvos_sched_n3_quiet(const uint32_t *spi, uint32_t sc, const uint32_t *desc, uint32_t dc) {
+    for (uint32_t i = 0u; i < sc; i++) {
+        if (spi[i] != 0x0780u && spi[i] != 0x7c00u) return 0;
+    }
+    for (uint32_t i = 0u; i < dc; i++) {
+        uint32_t w = desc[i];
+        if ((i == 0u && w == 0x383c0028u) || w == 0x10000000u || w <= 0xffffu) continue;
+        if ((w & 0xf8070000u) != 0x90000000u || (w & 0xffffu) + ((w >> 19) & 0x3fu) + 2u > sc) return 0;
+    }
+    return 1;
+}
+
 /* Patch every Bank-0 5.8 GHz TX gain write (0x17 / 0x3f) in a validated SPI FIFO buffer
  * to L1C's solved RFIC gain code. Returns number of gain words patched. */
 static inline uint32_t fpvos_sched_spi_patch_gain(uint32_t *spi, uint32_t n, uint8_t gain_code) {

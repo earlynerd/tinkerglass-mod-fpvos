@@ -6,6 +6,8 @@
  * flash. Every error path or exit restores DJI's stock O4 radio via
  * s2_radio_stock().
  *
+ * On the Goggles N3 (zv300) only the standalone L1C + standalone AP plan is taken.
+ *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 #ifndef FPVOS_S2_LOADER_H

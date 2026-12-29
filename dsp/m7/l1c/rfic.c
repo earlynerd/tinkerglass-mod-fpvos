@@ -74,6 +74,89 @@ static void rfic_delay_us(uint32_t us)
     for (volatile uint32_t i = 0u; i < us * 100u; i++) cm7_nop();
 }
 
+/* The N3's image holds no transmit code until the contract's tx_live says so. */
+#if !defined(S2_BOARD_N3) || TG_S2DSP_TX_LIVE
+#define RF_TX_BUILT 1
+#else
+#define RF_TX_BUILT 0
+#endif
+#define AFE_TXO ((uint32_t)TG_S2DSP_AFE_TX_5G_MMIO - AFE_BASE) /* the transmit lane's DAC block */
+
+#if defined(S2_BOARD_N3)
+/* The N3 as OpenOFDM drives it (MIT; its ant4u/hook/l1c/rfic.c and docs/N3-L1C-MAP.md).
+ * Antennas 0/1 sit on SPI port 1 and antennas 2/3 on port 0; "port" elsewhere in this file stays the logical one. */
+#define RF_SPI_PORT(logical) ((logical) ^ 1u)
+#define RF_TX_LOGICAL_PORT   0u /* the chip of antennas 0/1 transmits */
+
+/* 31 pads, not the Goggles 3's one. */
+#define RF_N3_PINS_REG   0x400050d0u
+#define RF_N3_PINS_COUNT 31u
+#define RF_N3_PINS_GPIO  0x00010060u
+
+static void rf_pins_apply(void)
+{
+    for (uint32_t i = 0u; i < RF_N3_PINS_COUNT; i++) S2_REG32(RF_N3_PINS_REG + 4u * i) = RF_N3_PINS_GPIO;
+}
+
+/* External receive amplifiers: one pin pattern per antenna with the amplifier on, one with it bypassed. It is bypassed
+ * when the wanted gain falls to -1 dB and on again from +9 dB. While bypassed the RF chip gives 18 dB more, and the
+ * factory trim for that state (the second byte of amt.bin's pair) counts instead of the usual one. */
+#define N3_LNA_OFF_DB    (-1)
+#define N3_LNA_ON_DB     9
+#define N3_LNA_STEPS     9 /* 18 dB in 2 dB table steps */
+
+static uint32_t g_lna_ants, g_lna_byp; /* antennas in use, and those with the amplifier bypassed */
+static int8_t   g_lna_byp_trim[4];
+
+static uint32_t n3_fem_amps(void)
+{
+    static const uint8_t on[4] = { 0x08u, 0x40u, 0x01u, 0x02u }, byp[4] = { 0x18u, 0xc0u, 0x00u, 0x00u };
+    uint32_t w = 0u;
+    for (uint32_t a = 0u; a < 4u; a++) {
+        if (g_lna_ants & (1u << a)) w |= (g_lna_byp & (1u << a)) ? byp[a] : on[a];
+    }
+    return w;
+}
+
+/* The same as three sequencer commands: pin 16 low, pin 17 high, then the amplifiers. */
+static void n3_fem_cmds(uint32_t cmd[3])
+{
+    cmd[0] = 0x21000001u;
+    cmd[1] = 0x21030001u;
+    cmd[2] = 0x29000001u | (n3_fem_amps() << 16);
+}
+
+static void n3_fem_write(void)
+{
+    g_fem_rx_b1 = n3_fem_amps();
+    g_fem_rx_b2 = 0x02u;
+    S2_REG32(RF_GPIO_BANK1) = g_fem_rx_b1;
+    S2_REG32(RF_GPIO_BANK2) = g_fem_rx_b2;
+}
+
+/* A step (0..43) holds the whole wanted gain, factory trim included: 45 - 2 * (step - trim) dB. */
+static void n3_lna_choose(uint32_t ant, uint32_t step)
+{
+    const uint32_t bit = 1u << ant;
+    if (step >= FPVOS_L1C_GAIN_STEPS) step = FPVOS_L1C_GAIN_STEPS - 1u;
+    int32_t db = FPVOS_L1C_GAIN_DB_MAX - 2 * ((int32_t)step - (int32_t)g_rx_gain_trim[ant]);
+    if ((g_lna_byp & bit) ? db < N3_LNA_ON_DB : db > N3_LNA_OFF_DB) return;
+    g_lna_byp ^= bit;
+}
+
+static uint8_t rfic_n3_gain_byte(uint32_t ant, uint32_t step, uint32_t bypassed)
+{
+    if (bypassed & (1u << ant)) {
+        int32_t s = (int32_t)step - N3_LNA_STEPS - (int32_t)g_rx_gain_trim[ant] + (int32_t)g_lna_byp_trim[ant];
+        step = (s < 0) ? 0u : (uint32_t)s; /* lut_byte clamps the top */
+    }
+    return fpvos_l1c_gain_lut_byte(step);
+}
+#else
+#define RF_SPI_PORT(logical) (logical)
+#define RF_TX_LOGICAL_PORT   1u
+#endif
+
 static uint32_t rf_gpio_map(uint32_t pin)
 {
     if (pin >= 24u) pin += 40u;
@@ -84,7 +167,7 @@ static uint32_t rf_gpio_map(uint32_t pin)
 static void rf_gpio_set(uint32_t pin, int high)
 {
     uint32_t m = rf_gpio_map(pin);
-    volatile uint32_t *reg = (volatile uint32_t *)(uintptr_t)(0x5200c810u + (m >> 3) * 4u);
+    volatile uint32_t *reg = &S2_REG32(0x5200c810u + (m >> 3) * 4u); /* S2_REG32 so the host test can mock it */
     uint32_t bit = 1u << (m & 7u);
     if (high) *reg |= bit;
     else      *reg &= ~bit;
@@ -108,6 +191,9 @@ static void rfic_hw_power_reset(void)
     /* Exact stock L1C RF GPIO & RFIC pad IOMUX init (0x730186c8 -> 0x400050d0..0x400051dc).
      * Without this, 0x400050d4..0x40005148 stay at LK reset default 0x00010015/0x00010011 and
      * 0x5200c810/c814/c818 FEM PA, LNA, and SPDT signals never reach the physical chip pins. */
+#if defined(S2_BOARD_N3)
+    rf_pins_apply();
+#else
     S2_REG32(0x400051dcu) = 0u;
     for (uint32_t off = 0x0d0u; off <= 0x148u; off += 4u) S2_REG32(0x40005000u + off) = 0x00010060u;
     S2_REG32(0x4000514cu) = 0x00020065u;
@@ -125,6 +211,7 @@ static void rfic_hw_power_reset(void)
     for (uint32_t off = 0x180u; off <= 0x1b4u; off += 4u) S2_REG32(0x40005000u + off) = 0x00010063u;
     S2_REG32(0x40005198u) = 0x00010062u; S2_REG32(0x400051a0u) = 0x00010062u;
     S2_REG32(0x400051a8u) = 0x00010062u; S2_REG32(0x400051b0u) = 0x00010062u;
+#endif
     cm7_dsb();
 
     rf_gpio_set(32u, 1);
@@ -181,43 +268,54 @@ static int rfic_init_afe_clocks(void)
     }
     if (!locked) return 0;
 
-    /* Enable TX DAC channel clock gates (0x00a0..0x00ac) and cold-boot AFE_TX2 (0x48059600)
-     * analog bias around the global AFE bias enable (0x0200), then immediately power AFE_TX2
-     * back OFF so the TX DAC stays silent until an explicit timed TX burst. */
+#if !RF_TX_BUILT
+    /* Receive only: the TX DACs and AFE_TX2 are never touched, just the global AFE bias. */
+    S2_REG32(AFE_BASE + 0x0204u) = 0x0008u;
+    S2_REG32(AFE_BASE + 0x0200u) = 0x0001u;
+    rfic_delay_us(100u);
+    cm7_dsb();
+#else
+    /* Enable TX DAC channel clock gates and cold-boot AFE_TX analog bias around the global AFE bias enable (0x0200),
+     * then immediately power AFE_TX back OFF so the TX DAC stays silent until an explicit timed TX burst. */
+#if defined(S2_BOARD_N3)
+    S2_REG32(AFE_BASE + 0x00a0u + 4u * (uint32_t)TG_S2DSP_TXDFE_5G_LANE) = 1u;
+#else
     for (uint32_t ch = 0u; ch < 4u; ch++) {
         S2_REG32(AFE_BASE + 0x00a0u + ch * 4u) = 1u;
     }
-    S2_REG32(AFE_BASE + 0x1690u) = 0u;
-    S2_REG32(AFE_BASE + 0x1610u) = 1u;
+#endif
+    S2_REG32(AFE_BASE + AFE_TXO + 0x90u) = 0u;
+    S2_REG32(AFE_BASE + AFE_TXO + 0x10u) = 1u;
     S2_REG32(AFE_BASE + 0x0204u) = 0x0008u;
-    S2_REG32(AFE_BASE + 0x1640u) = 0u;
-    S2_REG32(AFE_BASE + 0x1644u) = 0u;
-    S2_REG32(AFE_BASE + 0x1648u) = 0u;
-    S2_REG32(AFE_BASE + 0x1618u) = 0u;
-    for (uint32_t off = 0x1620u; off <= 0x163cu; off += 4u) S2_REG32(AFE_BASE + off) = 0x0006u;
-    S2_REG32(AFE_BASE + 0x1694u) = 0u;
-    S2_REG32(AFE_BASE + 0x1600u) = 1u;
+    S2_REG32(AFE_BASE + AFE_TXO + 0x40u) = 0u;
+    S2_REG32(AFE_BASE + AFE_TXO + 0x44u) = 0u;
+    S2_REG32(AFE_BASE + AFE_TXO + 0x48u) = 0u;
+    S2_REG32(AFE_BASE + AFE_TXO + 0x18u) = 0u;
+    for (uint32_t off = 0x20u; off <= 0x3cu; off += 4u) S2_REG32(AFE_BASE + AFE_TXO + off) = 0x0006u;
+    S2_REG32(AFE_BASE + AFE_TXO + 0x94u) = 0u;
+    S2_REG32(AFE_BASE + AFE_TXO + 0x00u) = 1u;
     S2_REG32(AFE_BASE + 0x0200u) = 0x0001u;
-    S2_REG32(AFE_BASE + 0x1614u) = 1u;
+    S2_REG32(AFE_BASE + AFE_TXO + 0x14u) = 1u;
     rfic_delay_us(100u);
-    S2_REG32(AFE_BASE + 0x1604u) = 1u;
-    S2_REG32(AFE_BASE + 0x1608u) = 1u;
-    S2_REG32(AFE_BASE + 0x160cu) = 1u;
-    S2_REG32(AFE_BASE + 0x1688u) = 0u;
-    S2_REG32(AFE_BASE + 0x1680u) = 1u;
-    S2_REG32(AFE_BASE + 0x1684u) = 1u;
-    S2_REG32(AFE_BASE + 0x1618u) = 0u;
+    S2_REG32(AFE_BASE + AFE_TXO + 0x04u) = 1u;
+    S2_REG32(AFE_BASE + AFE_TXO + 0x08u) = 1u;
+    S2_REG32(AFE_BASE + AFE_TXO + 0x0cu) = 1u;
+    S2_REG32(AFE_BASE + AFE_TXO + 0x88u) = 0u;
+    S2_REG32(AFE_BASE + AFE_TXO + 0x80u) = 1u;
+    S2_REG32(AFE_BASE + AFE_TXO + 0x84u) = 1u;
+    S2_REG32(AFE_BASE + AFE_TXO + 0x18u) = 0u;
     cm7_dsb();
-    /* Leave AFE_TX2 strictly powered down at idle. */
-    S2_REG32(AFE_BASE + 0x1684u) = 0u;
-    S2_REG32(AFE_BASE + 0x1680u) = 0u;
-    S2_REG32(AFE_BASE + 0x160cu) = 0u;
-    S2_REG32(AFE_BASE + 0x1608u) = 0u;
-    S2_REG32(AFE_BASE + 0x1604u) = 0u;
-    S2_REG32(AFE_BASE + 0x1614u) = 0u;
-    S2_REG32(AFE_BASE + 0x1600u) = 0u;
-    S2_REG32(AFE_BASE + 0x1610u) = 0u;
+    /* Leave AFE_TX strictly powered down at idle. */
+    S2_REG32(AFE_BASE + AFE_TXO + 0x84u) = 0u;
+    S2_REG32(AFE_BASE + AFE_TXO + 0x80u) = 0u;
+    S2_REG32(AFE_BASE + AFE_TXO + 0x0cu) = 0u;
+    S2_REG32(AFE_BASE + AFE_TXO + 0x08u) = 0u;
+    S2_REG32(AFE_BASE + AFE_TXO + 0x04u) = 0u;
+    S2_REG32(AFE_BASE + AFE_TXO + 0x14u) = 0u;
+    S2_REG32(AFE_BASE + AFE_TXO + 0x00u) = 0u;
+    S2_REG32(AFE_BASE + AFE_TXO + 0x10u) = 0u;
     cm7_dsb();
+#endif
 
     for (size_t i = 0u; i < sizeof(rx_adc_pre) / sizeof(rx_adc_pre[0]); i++) {
         for (uint32_t ch = 0u; ch < 4u; ch++) {
@@ -274,8 +372,8 @@ static int rfic_init_afe_clocks(void)
 
 static struct rfic_spi_port rfic_init_port(uint32_t port)
 {
-    uint32_t addr = RFIC_SPI_BASE + RFIC_SPI_STRIDE * port;
-    uint32_t companion = RFIC_SPI_COMPANION + RFIC_SPI_COMPANION_STRIDE * port;
+    uint32_t addr = RFIC_SPI_BASE + RFIC_SPI_STRIDE * RF_SPI_PORT(port);
+    uint32_t companion = RFIC_SPI_COMPANION + RFIC_SPI_COMPANION_STRIDE * RF_SPI_PORT(port);
     struct rfic_spi_port spi = { addr, (companion >> 8) << 1 };
 
     S2_REG32(addr + 0x10u) = SPI_CFG_WRITE;
@@ -434,6 +532,18 @@ static void rfic_set_rx_trim(const int8_t trim[4])
     }
 }
 
+#if defined(S2_BOARD_N3)
+static void rfic_set_lna_byp_trim(const int8_t trim[4])
+{
+    for (unsigned a = 0u; a < 4u; a++) {
+        int32_t t = (int32_t)trim[a];
+        if (t < -12) t = -12;
+        if (t >  12) t =  12;
+        g_lna_byp_trim[a] = (int8_t)t;
+    }
+}
+#endif
+
 static uint32_t g_adc_open;
 
 static void rx_adc_enable_lane(uint32_t lane, int enable)
@@ -459,19 +569,26 @@ static void rx_adc_enable_lane(uint32_t lane, int enable)
     cm7_dsb();
 }
 
-/* Emergency unconditional TX-off on RFIC port 1 (5.8 GHz TX RFIC) + external FEM RX restore. */
+/* Emergency unconditional TX-off on the 5.8 GHz TX RFIC + external FEM RX restore. */
 static void rfic_emergency_tx_off(void)
 {
+#if defined(S2_BOARD_N3)
+    if (g_lna_ants) n3_fem_write(); /* the amplifiers first; their pins do not need the PLL */
+#endif
     if ((S2_REG32(AFE_LOCK_REG) & 1u) == 0u) return;
-    struct rfic_spi_port spi = rfic_init_port(1u);
+    struct rfic_spi_port spi = rfic_init_port(RF_TX_LOGICAL_PORT);
     (void)rfic_spi_write(&spi, 0x78u, 0x00u);
     (void)rfic_spi_write(&spi, 0x7cu, 0x00u);
     (void)rfic_spi_write(&spi, 0x10u, 0x00u);
     (void)rfic_spi_write(&spi, 0x16u, 0x0fu);
     (void)rfic_spi_write(&spi, 0x38u, 0x00u);
     (void)rfic_spi_write(&spi, 0x3eu, 0x0fu);
+#if defined(S2_BOARD_N3)
+    if (g_lna_ants) n3_fem_write(); /* antennas 2/3 bypassed is the all-zero pattern */
+#else
     if (g_fem_rx_b1) S2_REG32(RF_GPIO_BANK1) = g_fem_rx_b1;
     if (g_fem_rx_b2) S2_REG32(RF_GPIO_BANK2) = g_fem_rx_b2;
+#endif
     cm7_dsb();
 }
 
@@ -530,6 +647,11 @@ static enum fpvos_l1c_status rfic_tune_port(uint32_t port, uint32_t pair_mask, i
     const uint8_t b74_41 = (uint8_t)(0x03u | ((uint32_t)rf.rxfe_t0 << 3));
     const uint8_t b56_41 = (uint8_t)(0x04u | (((uint32_t)rf.rxfe_t12 & 0x0fu) << 3));
     const uint8_t b56_47 = (uint8_t)(0x04u | (((uint32_t)rf.rxfe_t12 >> 4) << 4));
+#if defined(S2_BOARD_N3)
+    const uint8_t b6_41  = (uint8_t)(b56_41 ^ 0x06u); /* low bits 0x02 in bank 6, 0x04 in bank 5 */
+#else
+    const uint8_t b6_41  = b56_41;
+#endif
     const uint8_t b9_45  = (uint8_t)(0x60u | (rf.lna_5g & 0x1fu));
     const uint8_t b2_45  = (uint8_t)(0x20u | (rf.lna_5g & 0x1fu));
 
@@ -569,7 +691,7 @@ static enum fpvos_l1c_status rfic_tune_port(uint32_t port, uint32_t pair_mask, i
         0x7c07u, (uint16_t)(0x4100u | b74_41), 0x4764u,
         0x7c04u, (uint16_t)(0x4100u | b74_41), 0x4764u,
         0x7c05u, (uint16_t)(0x4100u | b56_41), (uint16_t)(0x4700u | b56_47),
-        0x7c06u, (uint16_t)(0x4100u | b56_41), (uint16_t)(0x4700u | b56_47),
+        0x7c06u, (uint16_t)(0x4100u | b6_41), (uint16_t)(0x4700u | b56_47),
         0x7c00u,
     };
     for (size_t i = 0u; i < sizeof(rx_fe) / sizeof(rx_fe[0]); i++) {
@@ -587,8 +709,12 @@ static enum fpvos_l1c_status rfic_tune_port(uint32_t port, uint32_t pair_mask, i
         if (pair_mask & (1u << ch)) {
             uint8_t vstep = step_pair[ch];
             if (vstep >= FPVOS_L1C_GAIN_STEPS) vstep = FPVOS_L1C_GAIN_STEPS - 1u;
+#if defined(S2_BOARD_N3)
+            uint8_t gb = rfic_n3_gain_byte(ant, vstep, g_lna_byp);
+#else
             uint8_t lut_idx = fpvos_l1c_vstep_to_lut(vstep, (int32_t)g_rx_gain_trim[ant], g_fem_lna_on[ant]);
             uint8_t gb = fpvos_l1c_gain_lut_byte(lut_idx);
+#endif
             g_gain_idx[ant]  = vstep;
             g_gain_byte[ant] = gb;
             if (!rfic_spi_write(&spi, gain_reg, gb) ||
@@ -655,6 +781,20 @@ static enum fpvos_l1c_status rfic_start_band4(uint32_t ant_mask, uint32_t nf,
     uint32_t mask = ant_mask & 0x0fu;
     if (mask == 0u) return FPVOS_L1C_BAD_ARG;
 
+#if defined(S2_BOARD_N3)
+    g_lna_ants = mask;
+    g_lna_byp = 0u;
+    for (uint32_t a = 0u; a < 4u; a++) {
+        if (mask & (1u << a)) n3_lna_choose(a, steps[a]);
+    }
+
+    rf_pins_apply();
+    S2_REG32(0x5200c868u) = 0u;
+    S2_REG32(0x5200c86cu) = 0u;
+    S2_REG32(0x5200c870u) = 0u;
+    n3_fem_write();
+    S2_REG32(0x5200c82cu) = 0x000000f0u;
+#else
     /* Compute external 5.8 GHz FEM RX LNA GPIOs (stock G3 Band 4: 0x4b all-ON, per-ant bypass up to 0xd8; zero TX PA bits). */
     g_fem_active_mask = mask;
     for (uint32_t a = 0u; a < 4u; a++) {
@@ -676,6 +816,7 @@ static enum fpvos_l1c_status rfic_start_band4(uint32_t ant_mask, uint32_t nf,
     S2_REG32(RF_GPIO_BANK1) = b1;
     S2_REG32(RF_GPIO_BANK2) = b2;
     S2_REG32(0x5200c82cu) = 0x000000f0u;
+#endif
 
     g_adc_open = lpf_mult >> 31;
     for (uint32_t lane = 0u; lane < 4u; lane++) {
@@ -685,17 +826,70 @@ static enum fpvos_l1c_status rfic_start_band4(uint32_t ant_mask, uint32_t nf,
     /* Always tune RFIC0 if ANT0/1 active, and ALWAYS tune RFIC1 (port 1) with TX banks ready
      * because Goggles 3 5.8 GHz TX routes through TXDFE2 -> AFE_TX2 -> RFIC on SPI port 1! */
     enum fpvos_l1c_status st;
-    if (mask & 0x03u) {
-        st = rfic_tune_port(0u, mask & 0x03u, 0, nf, pll_words, lpf_mult, &steps[0], &rf_chk[0]);
+#if defined(S2_BOARD_N3)
+    const int tx_port0 = RF_TX_BUILT; /* the N3 transmits on the chip of antennas 0/1 */
+    const int tx_ready = 0;
+#else
+    const int tx_port0 = 0;
+    const int tx_ready = 1;
+#endif
+    if ((mask & 0x03u) || tx_port0) {
+        st = rfic_tune_port(0u, mask & 0x03u, tx_port0, nf, pll_words, lpf_mult, &steps[0], &rf_chk[0]);
         if (st != FPVOS_L1C_OK) return st;
     }
-    st = rfic_tune_port(1u, (mask >> 2) & 0x03u, 1, nf, pll_words, lpf_mult, &steps[2], &rf_chk[1]);
+    st = rfic_tune_port(1u, (mask >> 2) & 0x03u, tx_ready, nf, pll_words, lpf_mult, &steps[2], &rf_chk[1]);
     return st;
 }
 
 static enum fpvos_l1c_status rfic_set_gain_steps(uint32_t ant_mask, const uint8_t steps[4])
 {
     if ((S2_REG32(AFE_LOCK_REG) & 1u) == 0u) return FPVOS_L1C_CLK_UNLOCKED;
+#if defined(S2_BOARD_N3)
+    /* An amplifier goes off before the RF chip's gain goes up, and on after that gain went down: while the chips are
+     * written, everything bypassed before or after stays bypassed. After a failed write it stays that way. */
+    const uint32_t was = g_lna_byp;
+    for (uint32_t a = 0u; a < 4u; a++) {
+        if (ant_mask & g_lna_ants & (1u << a)) n3_lna_choose(a, steps[a]);
+    }
+    const uint32_t bypassed = g_lna_byp;
+    g_lna_byp = was | bypassed;
+    if (g_lna_byp != was) n3_fem_write();
+    for (uint32_t port = 0u; port < 2u; port++) {
+        uint32_t pm = (ant_mask >> (port * 2u)) & 0x03u;
+        if (!pm) continue;
+        uint32_t dirty = 0u;
+        for (uint32_t ch = 0u; ch < 2u; ch++) {
+            if (!(pm & (1u << ch))) continue;
+            uint32_t ant = port * 2u + ch;
+            uint32_t s = steps[ant];
+            if (s >= FPVOS_L1C_GAIN_STEPS) s = FPVOS_L1C_GAIN_STEPS - 1u;
+            uint8_t gb = rfic_n3_gain_byte(ant, s, bypassed);
+            if (g_gain_idx[ant] != (uint8_t)s || g_gain_byte[ant] != gb) dirty |= (1u << ch);
+        }
+        if (!dirty) continue;
+        struct rfic_spi_port spi = rfic_init_port(port);
+        if (!rfic_spi_write(&spi, 0x7cu, 0x00u)) return FPVOS_L1C_TIMEOUT;
+        for (uint32_t ch = 0u; ch < 2u; ch++) {
+            if (!(dirty & (1u << ch))) continue;
+            uint32_t ant = port * 2u + ch;
+            uint32_t s = steps[ant];
+            if (s >= FPVOS_L1C_GAIN_STEPS) s = FPVOS_L1C_GAIN_STEPS - 1u;
+            uint8_t gb = rfic_n3_gain_byte(ant, s, bypassed);
+            uint8_t gain_reg = ch ? 0x2du : 0x25u;
+            uint8_t strb_reg = ch ? 0x29u : 0x21u;
+            if (!rfic_spi_write(&spi, gain_reg, gb) ||
+                !rfic_spi_write(&spi, strb_reg, 0x7du) ||
+                !rfic_spi_write(&spi, strb_reg, 0x7cu)) return FPVOS_L1C_TIMEOUT;
+            g_gain_idx[ant]  = (uint8_t)s;
+            g_gain_byte[ant] = gb;
+        }
+    }
+    if (g_lna_byp != bypassed) {
+        g_lna_byp = bypassed;
+        n3_fem_write();
+    }
+    return FPVOS_L1C_OK;
+#else
     int fem_changed = 0;
     for (uint32_t port = 0u; port < 2u; port++) {
         uint32_t pm = (ant_mask >> (port * 2u)) & 0x03u;
@@ -740,6 +934,7 @@ static enum fpvos_l1c_status rfic_set_gain_steps(uint32_t ant_mask, const uint8_
         cm7_dsb();
     }
     return FPVOS_L1C_OK;
+#endif
 }
 
 static inline int32_t rfic_iabs32(int32_t x) { return (x < 0) ? -x : x; }
@@ -878,6 +1073,10 @@ static void rfic_stop_all(uint32_t ant_mask)
     }
     S2_REG32(RF_GPIO_BANK1) = 0u;
     S2_REG32(RF_GPIO_BANK2) &= ~0x00000014u;
+#if defined(S2_BOARD_N3)
+    g_lna_ants = g_lna_byp = 0u;
+    g_fem_rx_b1 = g_fem_rx_b2 = 0u;
+#endif
     cm7_dsb();
 }
 

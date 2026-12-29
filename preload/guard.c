@@ -21,6 +21,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "fpvos_paths.h"
 #include "fpvos_session.h"
 #include "osd.h"
 #include "tg_fpvos_contract.h"
@@ -134,7 +135,7 @@ void guard_start(const tg_host *host) {
     pthread_t t;
     if (H->path(TG_PATH_KIND_RUN, NULL, g_run, sizeof g_run) <= 0 ||
         H->path(TG_PATH_KIND_FILES, NULL, files, sizeof files) <= 0) return;
-    snprintf(g_bin, sizeof g_bin, "%s/bin/fpvos_view", files);
+    fpvos_view_bin(g_bin, sizeof g_bin, files);
     if (pthread_create(&t, NULL, guard_thread, NULL) == 0) pthread_detach(t);
     else TG_LOG(H, TG_ERROR, "no guard: a killed session would keep the radio until a restart");
 }

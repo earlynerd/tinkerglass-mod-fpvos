@@ -15,6 +15,9 @@
 #include <stdint.h>
 
 #include "../../gen/tg_fpvos_contract.h"
+#if TG_S2DSP_BOARD_N3
+#define S2_BOARD_N3 1
+#endif
 #include "s2/s2_crt0.h"
 #include "s2/s2_cm7.h"
 #include "s2/s2_dwc3.h"
@@ -480,6 +483,11 @@ static uint32_t sched_config(const uint32_t *p, uint32_t nwords) {
     if (live && (!fpvos_sched_spi_safe(spi, scnt) || !fpvos_sched_desc_safe(desc, dcnt, SCHED_MAX_BURST))) {
         return 0xe000002au;
     }
+#if defined(S2_BOARD_N3)
+    if (live ? !TG_S2DSP_TX_LIVE || !fpvos_sched_n3_safe(spi, scnt, desc, dcnt, TG_S2DSP_TXDFE_5G_LANE, TG_S2DSP_RFIC_TX_5G_SPI_PORT,
+                                                         TG_S2DSP_FEM_5G_TX, TG_S2DSP_FEM_5G_RX, burst)
+             : !fpvos_sched_n3_quiet(spi, scnt, desc, dcnt)) return 0xe000002bu;
+#endif
 
     sched_stop();
     volatile uint32_t *rcmd = (volatile uint32_t *)(uintptr_t)L1C_RFC_CMD_BASE;

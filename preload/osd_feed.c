@@ -23,6 +23,7 @@
 
 #include "displayport_feed.h"
 #include "fpvos_osd_link.h"
+#include "fpvos_sym.h"
 #include "osd.h"
 #include "tg_fpvos_contract.h"
 
@@ -59,7 +60,7 @@ static void *feed_thread(void *arg) {
             if (m.type == FPVOS_OSD_SAY) stock_osd_say(m.kbps, m.quality);
             if (m.type == FPVOS_OSD_ARMED) record_armed(m.kbps);
             if (screen && !on) {
-                if (!process) *(void **)&process = dlsym(RTLD_DEFAULT, "DisplayPortProcess");
+                if (!process) *(void **)&process = tg_sym("DisplayPortProcess");
                 if (!ui) ui = stock_osd_start(H) == 0;
                 if (!process || !ui) {
                     if (!told) TG_LOG(H, TG_WARN, "no OSD: this UI lacks %s", process ? "its symbols" : "DisplayPortProcess");

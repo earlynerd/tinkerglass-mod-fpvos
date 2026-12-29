@@ -312,16 +312,24 @@ static void rxdfe_fire_start_seq(uint32_t ant_mask)
     S2_REG32(MDM_SEQ0_CTRL + 0x14u) = 0u;
     S2_REG32(MDM_CLK_BASE + 0x04u) &= ~1u;
 
+#if defined(S2_BOARD_N3)
+    uint32_t fem[3];
+    n3_fem_cmds(fem); /* the amplifiers as rfic.c last chose them */
+#else
     /* Preserve live per-antenna FEM LNA bypass state from rfic.c (0x4b all-ON .. 0xd8 all-bypass; zero TX PA bits!). */
     uint32_t fem_b1 = g_fem_rx_b1 ? g_fem_rx_b1 : 0x4bu, fem_b2 = 0u;
     if (ant_mask & 0x03u) fem_b2 |= 0x02u;
     if (ant_mask & 0x0cu) fem_b2 |= 0x01u;
-
-    uint32_t seq_on[14] = {
-        0x00000001u,
+    const uint32_t fem[3] = {
         0x21000001u | (fem_b2 << 16),
         0x21000001u | (fem_b2 << 16),
         0x29000001u | (fem_b1 << 16),
+    };
+#endif
+
+    uint32_t seq_on[14] = {
+        0x00000001u,
+        fem[0], fem[1], fem[2],
         0x23890001u, 0x238b0001u, 0x238d0001u, 0x238f0001u,
         /* Only waits before the RX gate, no TX gate (0x3880) or TXDFE start (0x3001): lane 2 is our transmitter, and
          * started with nothing queued it takes no burst any more (four antennas then never logged in). */

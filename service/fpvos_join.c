@@ -39,6 +39,7 @@
 #include "fpvos_fall.h"
 #include "fpvos_peek.h"
 #include "fpvos_rx.h"
+#include "fpvos_join_defaults.h"
 #include "fpvos_video.h"
 #include "fpvos_rx_gain.h"
 #include "fpvos_session.h"
@@ -1751,8 +1752,11 @@ static void join_fill_args(int argc, char **argv, int *ok, const char **assets, 
                 fe->fem_bank2_en = 1u; fe->fem_bank2_tx = (uint8_t)t2; fe->fem_bank2_rx = (uint8_t)r2;
             }
         }
-        else if (!strcmp(a, "--rx-off")) fe->rx_off = 1u;   /* ant 2/3 */
-        else if (!strcmp(a, "--no-rx-mute")) fe->rx_mute = 0u; /* ant 0/1 */
+        else if (!strcmp(a, "--rx-off")) fe->rx_off = TG_S2DSP_BOARD_N3 ? 2u : 1u;   /* ant 2/3 */
+        else if (!strcmp(a, "--no-rx-mute")) { /* ant 0/1; on the N3 they are on the chip that transmits */
+            fe->rx_mute = 0u;
+            if (TG_S2DSP_BOARD_N3) fe->rx_off = 0u;
+        }
         else if (i == 2 && !strcmp(a, "--session")) { /* handled by cmd_join */ }
         else if (!strcmp(a, "--free-run") || !strcmp(a, "--no-seek") || !strcmp(a, "--no-both") || !strncmp(a, "--width=", 8) || !strncmp(a, "--video=", 8) || !strcmp(a, "--free-panel") ||
                  !strcmp(a, "--quad") || !strncmp(a, "--region=", 9) || !strncmp(a, "--tx-power=", 11) || !strncmp(a, "--tx-cap=", 9) || !strncmp(a, "--air-power=", 12) ||
@@ -2366,14 +2370,8 @@ int cmd_join(int argc, char **argv) {
     uint32_t slots[2] = { S2_TX_SLOT0, S2_TX_SLOT1 };
     ar8030_s2_rfc_tx_fe_opts fe;
     memset(&fe, 0, sizeof fe);
-    /* Goggles 3 5.8 GHz Band-4 Bank-1 external FEM: Ch0 PA TX = 0x57, RX restore = 0x4b */
-    fe.fem_bank1_en = 1u;
-    fe.fem_bank1_tx = 0x57u;
-    fe.fem_bank1_rx = 0x4bu;
-    fe.fem_bank2_en = 1u; /* 6 to 7 dB more on air */
-    fe.fem_bank2_tx = 0x01u;
-    fe.fem_bank2_rx = 0x02u;
-    fe.rx_mute = 1u; /* the video after our reply comes out cleaner (s2-docs 07) */
+    /* The external 5.8 GHz amplifiers: antenna 0 transmits, then all receive (contract) */
+    fpvos_join_tx_defaults(&fe, &gain, TG_S2DSP_BOARD_N3);
     join_ctx *c = calloc(1, sizeof *c);
     if (!c) return 1;
     c->carrier_hz = JOIN_CARRIER_HZ;
@@ -2383,8 +2381,28 @@ int cmd_join(int argc, char **argv) {
     c->ul_us = 3285.0; /* on air some 20 us later: the latency was calibrated on leakage (docs/status.md) */
     (void)fpvos_rate_parse(&c->rate, "auto"); /* --mcs= is for the bench */
     join_fill_args(argc, argv, &ok, &assets, &bind, &ch, &gain, &live, &ant, &c->carrier_hz, &lat, &c->ul_us, slots, &secs, &fe, &c->rate);
+    if (ant == 0xffu) ant = 1u;
+    if (ant >= 2u) {
+        fprintf(stderr, "join: --ant=2 and 3 alone are not received; --quad uses all four\n");
+        ok = 0;
+    }
     /* Receive from the radio's IQ dump ring. */
     uint32_t stream_f = ant < 4u ? S2_STREAM_F_RING : 0u;
+#if TG_S2DSP_BOARD_N3
+    if (fe.fem_bank2_en) {
+        fprintf(stderr, "join: the amplifier options for GPIO bank 2 are for the Goggles 3\n");
+        ok = 0;
+    }
+#endif
+    if (!fpvos_tx_gain_allowed(gain, TG_S2DSP_BOARD_N3)) {
+        fprintf(stderr, "join: --tx-gain above 0x%02x is not allowed on these goggles (contract.json: tx_safe_gain_max)\n",
+                (unsigned)TG_S2DSP_TX_SAFE_GAIN_MAX);
+        ok = 0;
+    }
+    if (live && !TG_S2DSP_TX_LIVE) {
+        fprintf(stderr, "join: transmitting is not enabled on these goggles (contract.json: tx_live)\n");
+        ok = 0;
+    }
     int comb_ants = 2;
     c->seek = !bind; /* what is known is the air unit from before */
     for (int i = 2; i < argc; i++) {
@@ -2480,11 +2498,14 @@ int cmd_join(int argc, char **argv) {
         ok = 0;
     }
     if (ant == 2u || ant == 3u) fe.rx_mute = 0u; /* it is for ant 0 and 1 */
+#if !TG_S2DSP_BOARD_N3
     if (comb_ants == 4) fe.rx_off = 1u; /* RFIC1 hosts ANT2/3 RX + 5.8 GHz TX: mute ANT2/3 during TX */
-    if (comb_ants == 4 && stream_f && fe.rx_mute) stream_f |= S2_STREAM_F_QUAD;
-    else if (comb_ants == 2 && stream_f && ant < 2u && fe.rx_mute) stream_f |= S2_STREAM_F_BOTH;
+#endif
+    const int muted = fpvos_join_reply_muted(&fe, ant, TG_S2DSP_BOARD_N3);
+    if (comb_ants == 4 && stream_f && muted) stream_f |= S2_STREAM_F_QUAD;
+    else if (comb_ants == 2 && stream_f && ant < 2u && muted) stream_f |= S2_STREAM_F_BOTH;
     if (c->width && !c->widths.fixed && c->probe) c->width = 0;
-    if (c->width && (!stream_f || ant > 1u || comb_ants == 1 || !fe.rx_mute || (c->widths.fixed && !c->seek) || c->probe_width)) { /* else the search begins with the link: join_width_seek() */
+    if (c->width && (!stream_f || ant > 1u || comb_ants == 1 || !muted || (c->widths.fixed && !c->seek) || c->probe_width)) { /* else the search begins with the link: join_width_seek() */
         fprintf(stderr, "join: --width needs --ant=0 or 1, two or four antennas and the modem's search\n");
         ok = 0;
     }

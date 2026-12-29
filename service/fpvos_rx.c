@@ -561,6 +561,7 @@ static int take_packet(fpvos_rx *rx, const uint8_t *data, size_t n, size_t parts
         for (size_t b = 8u * i; b < 8u * i + 8u; b++) v = v << 1 | (unsigned)(data[b] ^ rx->scrambler[b]);
         raw[i] = (uint8_t)v;
     }
+    if (n < 2u) return 0; /* never so short; without it gcc -fsanitize warns that raw may be unset */
     const size_t len = (size_t)raw[0] << 8 | raw[1];
     const size_t body = part - FPVOS_PART_HEADER - FPVOS_PART_CRC;
     for (size_t k = 0u; k < parts; k++) {

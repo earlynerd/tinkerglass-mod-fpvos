@@ -36,6 +36,7 @@
 #include "fpvos_tx_cal.h"
 #include "fpvos_view_internal.h"
 #include "open8030_mac.h"
+#include "../preload/fpvos_paths.h"
 #include "s2_loader.h"
 #include "tg_contract.h"
 #include "tg_fpvos_contract.h"
@@ -234,7 +235,7 @@ uint8_t *load_asset_file(const char *rel_name, size_t max_len, size_t *out_len) 
             }
         }
     }
-    snprintf(paths[npaths++], sizeof paths[0], TG_PATH_CURRENT "/mods/fpvos/assets/%s", rel_name);
+    snprintf(paths[npaths++], sizeof paths[0], "%s/mods/fpvos/assets/%s", fpvos_current_dir(), rel_name);
 
     for (int i = 0; i < npaths; i++) {
         FILE *f = fopen(paths[i], "rb");

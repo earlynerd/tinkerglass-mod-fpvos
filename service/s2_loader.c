@@ -311,7 +311,7 @@ static int lk_read_prompt(int fd, char *out, size_t max, int ms) {
     size_t n = 0;
     while (mono_us() < end) {
         struct pollfd p = { .fd = fd, .events = POLLIN };
-        if (poll(&p, 1, 20) <= 0) {
+        if (poll(&p, 1, TG_S2DSP_LK_QUIET_MS) <= 0) { /* this long silent after a prompt: LK is done */
             if (n >= 2 && !memcmp(out + n - 2, "] ", 2)) return 1;
             continue;
         }

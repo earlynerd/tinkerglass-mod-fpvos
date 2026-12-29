@@ -40,6 +40,7 @@
 #include "fpvos_link.h"
 #include "fpvos_reply.h"
 #include "fpvos_rx.h"
+#include "fpvos_join_defaults.h"
 #include "fpvos_session.h"
 #include "fpvos_tx_cal.h"
 #include "fpvos_tx_pwr.h"
@@ -358,8 +359,12 @@ int cmd_tx_cal(int argc, char **argv) {
     ar8030_s2_rfc_tx_fe_opts fe;
     memset(&fe, 0, sizeof fe);
     fe.fem_bank1_en = 1u;
-    fe.fem_bank1_tx = 0x57u;
-    fe.fem_bank1_rx = 0x4bu;
+    fe.fem_bank1_tx = AR8030_S2_FEM_5G_TX;
+    fe.fem_bank1_rx = AR8030_S2_FEM_5G_RX;
+    if (TG_S2DSP_BOARD_N3) {
+        fe.tx_off_first = 1u;
+        fe.rx_off = 2u;
+    }
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--live-tx")) live_tx = 1;
         else if (!strcmp(argv[i], "--no-lock")) try_lock = 0;
@@ -442,6 +447,19 @@ int cmd_tx_cal(int argc, char **argv) {
     }
     if (n_shots < 1) n_shots = 1;
     if (n_shots > TXCAL_MAX_SHOTS) n_shots = TXCAL_MAX_SHOTS;
+    if (TG_S2DSP_BOARD_N3 && fe.fem_bank2_en) {
+        fprintf(stderr, "tx-cal: GPIO bank 2 is for the Goggles 3\n");
+        return 2;
+    }
+    if (!fpvos_tx_gain_allowed(tx_gain, TG_S2DSP_BOARD_N3)) {
+        fprintf(stderr, "tx-cal: --tx-gain above 0x%02x is not allowed on these goggles (contract.json: tx_safe_gain_max)\n",
+                (unsigned)TG_S2DSP_TX_SAFE_GAIN_MAX);
+        return 2;
+    }
+    if (live_tx && !TG_S2DSP_TX_LIVE) {
+        fprintf(stderr, "tx-cal: transmitting is not enabled on these goggles (contract.json: tx_live)\n");
+        return 2;
+    }
 
     uint32_t reg_blk = FPVOS_TX_REGION_CE;
     int reg_auto = 1;

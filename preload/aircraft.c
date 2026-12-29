@@ -34,12 +34,14 @@
 
 #include "tg.h"
 #include "fpvos_session.h"
+#include "fpvos_sym.h"
 #include "osd.h"
 #include "tg_fpvos_contract.h"
 #include "tg_request.h"
 
-#define BUILD_LINE "ro.build.version.incremental=38460"   /* fw 01.00.1600 */
-#define SET_GOT_FROM_VMT 0x2bb80    /* the setter's GOT slot, relative to the tile class vtable */
+/* The UI build and the menu offset they are for: contract.json's stock_menu, per goggles. */
+#define BUILD_LINE "ro.build.version.incremental=" TG_STOCK_MENU_BUILD
+#define SET_GOT_FROM_VMT TG_STOCK_MENU_SET_GOT
 #define SLOT_SIZE 11
 #define SLOT_AT   12
 #define SETTLE_MS 6000              /* after libew_gls.so: the other mods' rows come first */
@@ -161,7 +163,7 @@ static int ticked(int stock)
 __attribute__((visibility("default"))) int DuStatusMenuUavSwitchDataSource_OnGetToSetUavType(void *self)
 {
     static int (*real)(void *);
-    if (!real) *(void **)&real = dlsym(RTLD_NEXT, "DuStatusMenuUavSwitchDataSource_OnGetToSetUavType");
+    if (!real) *(void **)&real = tg_sym_next("DuStatusMenuUavSwitchDataSource_OnGetToSetUavType", NULL);
     return ticked(real ? real(self) : -1);
 }
 
@@ -169,7 +171,7 @@ __attribute__((visibility("default"))) int DuStatusMenuUavSwitchDataSource_OnGet
 __attribute__((visibility("default"))) void MxBindableBaseRadioGroupMenuItem_onActivate(void *self, void *sender)
 {
     static void (*real)(void *, void *);
-    if (!real) *(void **)&real = dlsym(RTLD_NEXT, "MxBindableBaseRadioGroupMenuItem_onActivate");
+    if (!real) *(void **)&real = tg_sym_next("MxBindableBaseRadioGroupMenuItem_onActivate", NULL);
     t_press = 1;
     if (real) real(self, sender);
     t_press = 0;
@@ -243,6 +245,32 @@ static void resolve(void *h, ew_syms_t *s)
     if (s->ds_vmt) s->set_slot = (void **)((char *)s->ds_vmt + SET_GOT_FROM_VMT);
 }
 
+/* A slot may only be replaced if it holds what belongs there: the function of that name, or another mod's hook over it
+ * (theirs were put in before; every mod exports tg_mod_init). Anything else means the offset is not for this build. */
+static int slot_holds(void *value, const char *name)
+{
+    if (!value) return 0;
+    if (value == tg_sym(name)) return 1;
+    Dl_info info;
+    if (!dladdr(value, &info) || !info.dli_fname) return 0;
+    void *h = dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD);
+    if (!h) return 0;
+    const int mod = dlsym(h, "tg_mod_init") != NULL;
+    dlclose(h);
+    return mod;
+}
+
+static int slots_match(const ew_syms_t *s)
+{
+    if (!s->ds_vmt || !s->set_slot) return 0;
+    /* set_slot is computed: only read it if it is inside the library the vtable is in */
+    Dl_info vmt, slot;
+    if (!dladdr(s->ds_vmt, &vmt) || !dladdr(s->set_slot, &slot) || vmt.dli_fbase != slot.dli_fbase) return 0;
+    return slot_holds(s->ds_vmt[SLOT_SIZE], "DuStatusMenuUavSwitchItemMenuDataSource_Size") &&
+           slot_holds(s->ds_vmt[SLOT_AT], "DuStatusMenuUavSwitchItemMenuDataSource_At") &&
+           slot_holds(*s->set_slot, "DuStatusMenuUavSwitchDataSource_OnSetToSetUavType");
+}
+
 /* The loader runs before dji_glasses has loaded libew_gls.so */
 static void *worker(void *arg)
 {
@@ -254,7 +282,8 @@ static void *worker(void *arg)
             usleep(SETTLE_MS * 1000);
             ew_syms_t s;
             resolve(h, &s);
-            aircraft_install(&s);
+            if (slots_match(&s)) aircraft_install(&s);
+            else NOTE(TG_WARN, "aircraft row: not installed, the menu does not match its symbols");
             return NULL;
         }
         usleep(250 * 1000);
@@ -277,7 +306,7 @@ void aircraft_start(const tg_host *host)
     if (fd >= 0) close(fd);
     buf[n > 0 ? n : 0] = 0;
     if (!build_ok(buf)) {       /* the offsets are for this one build */
-        TG_LOG(H, TG_WARN, "aircraft row: off, needs fw 01.00.1600 (build 38460)");
+        TG_LOG(H, TG_WARN, "aircraft row: off, needs the firmware of build " TG_STOCK_MENU_BUILD);
         return;
     }
     pthread_t th;
