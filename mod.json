@@ -2,7 +2,8 @@
   "$schema": "https://tinkerglass.org/contract/mod.schema.json",
   "schema": 3,
   "platforms": {
-    "zv902": "1.0.1600"
+    "zv902": "1.0.1600",
+    "zv300": "1.0.900"
   },
   "sdk": "^1.0.0",
   "id": "fpvos",
@@ -37,6 +38,7 @@
     "has the air unit take its pictures in step with the goggles' screen, without changing the screen's timing; it stops when the link ends",
     "moves a linked air unit to the channel that is chosen, or has it change channels by itself",
     "keeps the goggles awake during a session",
+    "during a session draws its own HUD, dynamic HUD, stats page, and in-goggle menu over the video, keeps OK, Back and Up (all buttons while the menu is open) from DJI's UI, plays buzzer alerts, and stops DJI's dji_arhome service until it ends",
     "decodes Open8030 MAC/link traffic and displays fpvOS video on the goggles' video plane",
     "keeps the power, the video mode and the camera's settings for each air unit, and puts them on the settings page when that one links",
     "adds an fpvOS page with a channel list, pairing and settings to the tinkerglass console and a live status row on Home"
@@ -47,13 +49,32 @@
     "assets/fpvos_burst_boot.bin",
     "assets/fpvos_burst1.bin",
     "assets/fpvos_burst2.bin",
-    "assets/fpvos_burst4.bin"
+    "assets/fpvos_burst4.bin",
+    "assets/hud_small.tgf",
+    "assets/hud_mid.tgf",
+    "assets/hud_big.tgf",
+    "assets/osd_fpvos.bin",
+    "assets/hud_label.tgf",
+    "assets/hud_note.tgf",
+    "assets/hud_row.tgf",
+    "assets/hud_unit.tgf",
+    "assets/hud_state.tgf",
+    "assets/hud_arena.tgf",
+    "assets/hud_s19.tgf",
+    "assets/hud_s20.tgf",
+    "assets/hud_s23.tgf",
+    "assets/hud_s36.tgf",
+    "assets/hud_font_OFL.txt",
+    "assets/idle_bg.bin",
+    "assets/icon.rgba",
+    "assets/tile.rgba"
   ],
   "build": {
     "preload": {
       "src": [
         "preload/fpvos_preload.c",
         "preload/aircraft.c",
+        "preload/beep.c",
         "preload/clip_poll.c",
         "preload/guard.c",
         "preload/osd_feed.c",
@@ -79,7 +100,7 @@
         ]
       },
       "fpvos_view": {
-        "cflags": ["-O3", "-mcpu=cortex-a55"],
+        "cflags": ["-O3", "-mcpu=cortex-a55", "-Wl,--export-dynamic-symbol=debug_hub_*"],
         "src": [
           "service/fpvos_view.c",
           "service/open8030_mac.c",
@@ -101,6 +122,13 @@
           "service/fpvos_tx_cal.c",
           "service/fpvos_join.c",
           "service/fpvos_session.c",
+          "service/fpvos_menu.c",
+          "service/fpvos_region.c",
+          "service/fpvos_region_data.c",
+          "service/fpvos_hud.c",
+          "service/fpvos_stats.c",
+          "service/fpvos_stats_page.c",
+          "service/fpvos_ui.c",
           "service/fpvos_osd_link.c"
         ],
         "include": [

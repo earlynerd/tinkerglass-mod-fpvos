@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: tinkerglass-org/tinkerglass
-          ref: eb2565f912d19e5fab2853eb9e11d4b196644c86
+          ref: 965db8e0f1bdfcf77db052e134f747b8fa7cbd3c
           path: tinkerglass
       - name: Run host C unit tests
         run: |
@@ -127,13 +127,55 @@ jobs:
           cc -std=c11 -Wall -Wextra -Werror -Iinclude -Igen -Ipreload -Itinkerglass/device/sdk \
             test/fpvos_rec_test.c -o /tmp/fpvos_rec_test
           /tmp/fpvos_rec_test
+          cc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-function -Iinclude \
+            test/fpvos_l1c_n3_test.c -o /tmp/fpvos_l1c_g3_test
+          /tmp/fpvos_l1c_g3_test
+          cc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-function -Iinclude -DS2_BOARD_N3 \
+            test/fpvos_l1c_n3_test.c -o /tmp/fpvos_l1c_n3_test
+          /tmp/fpvos_l1c_n3_test
+          cc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-function -Iinclude -DS2_BOARD_N3 -DN3_TX_OFF \
+            test/fpvos_l1c_n3_test.c -o /tmp/fpvos_l1c_n3_off_test
+          /tmp/fpvos_l1c_n3_off_test
+          cc -std=c11 -Wall -Wextra -Werror -Wno-unused-function -Iinclude -Igen -Itinkerglass/device/sdk -Itest/android \
+            -DGOGGLES3 test/fpvos_n3_host_test.c -lm -lpthread -o /tmp/fpvos_host_g3_test
+          /tmp/fpvos_host_g3_test
+          cc -std=c11 -Wall -Wextra -Werror -Wno-unused-function -Iinclude -Igen -Itinkerglass/device/sdk -Itest/android \
+            test/fpvos_n3_host_test.c -lm -lpthread -o /tmp/fpvos_host_n3_test
+          /tmp/fpvos_host_n3_test
+          cc -std=c11 -Wall -Wextra -Werror -Wno-unused-function -Iinclude -Igen -Itinkerglass/device/sdk -Itest/android \
+            -DN3_TX_OFF test/fpvos_n3_host_test.c -lm -lpthread -o /tmp/fpvos_host_n3_off_test
+          /tmp/fpvos_host_n3_off_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude -Igen \
+            service/fpvos_menu.c service/ar8030_osd.c service/fpvos_region.c service/fpvos_region_data.c \
+            test/fpvos_menu_test.c -o /tmp/fpvos_menu_test
+          /tmp/fpvos_menu_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude service/fpvos_stats.c test/fpvos_stats_test.c -lm -o /tmp/fpvos_stats_test
+          /tmp/fpvos_stats_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_motion_test.c -lm -o /tmp/fpvos_motion_test
+          /tmp/fpvos_motion_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_beep_test.c -o /tmp/fpvos_beep_test
+          /tmp/fpvos_beep_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude service/fpvos_region.c service/fpvos_region_data.c \
+            test/fpvos_region_test.c -o /tmp/fpvos_region_test
+          /tmp/fpvos_region_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_arena_test.c -o /tmp/fpvos_arena_test
+          /tmp/fpvos_arena_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_layout_test.c -o /tmp/fpvos_layout_test
+          /tmp/fpvos_layout_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_picture_test.c -o /tmp/fpvos_picture_test
+          /tmp/fpvos_picture_test
+          cc -std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -Iinclude -Igen \
+            service/fpvos_hud.c service/fpvos_menu.c service/ar8030_osd.c service/fpvos_region.c service/fpvos_region_data.c \
+            test/fpvos_layers_test.c -lm -o /tmp/fpvos_layers_test
+          /tmp/fpvos_layers_test
   build:
     if: github.ref_type != 'tag'
-    uses: tinkerglass-org/tinkerglass/.github/workflows/mod-build.yaml@eb2565f912d19e5fab2853eb9e11d4b196644c86
+    uses: tinkerglass-org/tinkerglass/.github/workflows/mod-build.yaml@965db8e0f1bdfcf77db052e134f747b8fa7cbd3c
   release:
+    needs: test
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
       id-token: write
       attestations: write
-    uses: tinkerglass-org/tinkerglass/.github/workflows/mod-release.yml@eb2565f912d19e5fab2853eb9e11d4b196644c86
+    uses: tinkerglass-org/tinkerglass/.github/workflows/mod-release.yml@965db8e0f1bdfcf77db052e134f747b8fa7cbd3c
