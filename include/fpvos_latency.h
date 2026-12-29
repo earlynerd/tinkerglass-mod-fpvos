@@ -36,7 +36,7 @@ typedef struct {
 } fpvos_lat_stats;
 
 typedef struct {
-    struct { uint64_t key; int64_t gap; uint32_t air, before; } open[FPVOS_LAT_OPEN];
+    struct { uint64_t key, capture; int64_t gap; uint32_t air, before; uint8_t keyframe; } open[FPVOS_LAT_OPEN];
     uint32_t head;
     int      have_base;
     int64_t  least, least_before; /* our clock at arrival - the air unit's at sending: now, in the period before */
@@ -65,6 +65,8 @@ static inline void fpvos_lat_arrived(fpvos_latency *l, uint64_t key, uint64_t ca
     l->open[i].key = key;
     l->open[i].gap = gap;
     l->open[i].air = air_us;
+    l->open[i].capture = 0u;
+    l->open[i].keyframe = 0u;
     l->open[i].before = 0u;
 }
 
@@ -72,6 +74,14 @@ static inline void fpvos_lat_arrived(fpvos_latency *l, uint64_t key, uint64_t ca
  * (The key of a picture in strips is when its first one came.) `radio` has that wait already, so it is taken out of `decoder`. */
 static inline void fpvos_lat_whole(fpvos_latency *l, uint64_t us) {
     if (l->head) l->open[(l->head - 1u) % FPVOS_LAT_OPEN].before = us < 1000000u ? (uint32_t)us : 0u;
+}
+
+/* What the Stats screen also tells of the picture fpvos_lat_arrived() just took */
+static inline void fpvos_lat_note(fpvos_latency *l, uint64_t capture, int keyframe) {
+    if (!l->head) return;
+    const uint32_t i = (l->head - 1u) % FPVOS_LAT_OPEN;
+    l->open[i].capture = capture;
+    l->open[i].keyframe = keyframe != 0;
 }
 
 static inline void fpvos_lat_count(fpvos_lat_stats *s, const uint32_t us[FPVOS_LAT_STAGES]) {
@@ -83,8 +93,14 @@ static inline void fpvos_lat_count(fpvos_lat_stats *s, const uint32_t us[FPVOS_L
     }
 }
 
-/* It is on the panel. Returns 0 if it is not known: it came without the air unit's times. */
-static inline int fpvos_lat_shown(fpvos_latency *l, uint64_t key, uint32_t decoder_us, uint32_t panel_us) {
+typedef struct {
+    uint32_t us[FPVOS_LAT_STAGES];
+    uint64_t capture; /* the air unit's clock */
+    int      keyframe;
+} fpvos_lat_one;
+
+/* It is on the panel; `one`, if given, gets its own times. Returns 0 if it is not known: it came without the air unit's times. */
+static inline int fpvos_lat_take(fpvos_latency *l, uint64_t key, uint32_t decoder_us, uint32_t panel_us, fpvos_lat_one *one) {
     for (uint32_t i = 0; key && i < FPVOS_LAT_OPEN; i++) {
         if (l->open[i].key != key) continue;
         const int64_t base = l->least < l->least_before ? l->least : l->least_before;
@@ -95,9 +111,19 @@ static inline int fpvos_lat_shown(fpvos_latency *l, uint64_t key, uint32_t decod
         fpvos_lat_count(&l->last, us);
         fpvos_lat_count(&l->run, us);
         l->open[i].key = 0u;
+        if (one) {
+            memcpy(one->us, us, sizeof us);
+            one->capture = l->open[i].capture;
+            one->keyframe = l->open[i].keyframe;
+        }
         return 1;
     }
     return 0;
+}
+
+/* It is on the panel. Returns 0 if it is not known: it came without the air unit's times. */
+static inline int fpvos_lat_shown(fpvos_latency *l, uint64_t key, uint32_t decoder_us, uint32_t panel_us) {
+    return fpvos_lat_take(l, key, decoder_us, panel_us, 0);
 }
 
 /* The time in ms that `percent` of the pictures stayed within, to a quarter of a ms */

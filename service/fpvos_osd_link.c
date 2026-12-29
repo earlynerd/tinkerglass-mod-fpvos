@@ -72,6 +72,7 @@ static int post_short(fpvos_osd_link *l, uint32_t type, int first, int second) {
 
 int fpvos_osd_link_say(fpvos_osd_link *l, int what, int value) { return post_short(l, FPVOS_OSD_SAY, what, value); }
 int fpvos_osd_link_armed(fpvos_osd_link *l, int armed) { return post_short(l, FPVOS_OSD_ARMED, armed, 0); }
+void fpvos_osd_link_beep(fpvos_osd_link *l, int tone) { (void)post_short(l, FPVOS_OSD_BEEP, tone, 0); }
 
 void fpvos_osd_link_close(fpvos_osd_link *l) {
     const fpvos_osd_msg m = { .magic = FPVOS_OSD_MAGIC, .type = FPVOS_OSD_BYE };

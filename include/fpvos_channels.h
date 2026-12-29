@@ -21,7 +21,7 @@
 
 #include "tg_fpvos_contract.h"
 
-static const struct { int index, mhz; } FPVOS_CH[] = { { 23, 5740 }, { 24, 5770 }, { 25, 5805 }, { 15, 5839 } };
+static const struct { int index, mhz, number; } FPVOS_CH[] = { { 23, 5740, 8 }, { 24, 5770, 9 }, { 25, 5805, 10 }, { 15, 5839, 11 } };
 #define FPVOS_NCH ((int)(sizeof FPVOS_CH / sizeof *FPVOS_CH))
 
 /* What is chosen: a channel's index, or */
@@ -36,6 +36,13 @@ static inline int fpvos_ch_mhz(int index) {
     const int row = fpvos_ch_row(index);
     return row < 0 ? 0 : FPVOS_CH[row].mhz;
 }
+/* The number to show; a channel the list does not have keeps its index */
+static inline int fpvos_ch_number(int index) {
+    const int row = fpvos_ch_row(index);
+    return row < 0 ? index : FPVOS_CH[row].number;
+}
+/* The channel the search tries after this one: every one of the list in turn */
+static inline int fpvos_ch_next(int index) { return FPVOS_CH[(fpvos_ch_row(index) + 1) % FPVOS_NCH].index; }
 
 /* What is chosen; AUTO when nothing is, or a channel the list does not have. */
 static inline int fpvos_ch_load(const char *data_dir) {
@@ -53,6 +60,19 @@ static inline int fpvos_ch_load(const char *data_dir) {
 static inline void fpvos_ch_text(int chosen, char *out, size_t cap) {
     if (chosen > 0) snprintf(out, cap, "channel=%d\n", chosen);
     else snprintf(out, cap, "channel=%s\n", chosen == FPVOS_CH_HOP ? "hop" : "auto");
+}
+static inline int fpvos_ch_save(const char *data_dir, int chosen) {
+    char path[320], tmp[336], text[32];
+    if (!data_dir || !*data_dir) return -1;
+    fpvos_ch_text(chosen, text, sizeof text);
+    snprintf(path, sizeof path, "%s/" TG_FPVOS_CONF_FILE, data_dir);
+    snprintf(tmp, sizeof tmp, "%s.new", path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return -1;
+    const int ok = fputs(text, f) >= 0 && fclose(f) == 0;
+    if (ok && rename(tmp, path) == 0) return 0;
+    (void)remove(tmp);
+    return -1;
 }
 
 /* The file of the run directory with the channel the link is on: -1 when there is none that the list has */

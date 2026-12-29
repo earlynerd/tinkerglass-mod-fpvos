@@ -66,6 +66,19 @@ void *memset(void *dst, int c, size_t n);
 static const struct { int mcs; int stat; } k_fpvos_rate[FPVOS_RATES] = {
     { -1, 6 }, { 0, 5 }, { 3, 0 }, { 5, 1 }, { 6, 2 }, { 8, 3 }, { 10, 4 },
 };
+/* What a link carries at `mcs` and `mhz`, kbps; 0: not known. Open8030's link_rate_kbps() (MIT), which gives stock's figure: eight blocks
+ * a cycle of 288 symbols x the modulation's bits, doubled per width step from 5 MHz (40 MHz are coded as 20 and take a shorter cycle), seven
+ * bytes off per group of code words. MCS -1 is MCS 0 with each bit twice. */
+static inline int fpvos_rate_kbps(int mcs, int mhz) {
+    static const uint8_t bits[5] = { 1, 2, 4, 6, 8 }, cr[16] = { 0,0,0,1,2,0,1,2,0,1,2,0,1,2,0,1 };
+    static const uint8_t mod[16] = { 0,0,0,0,0,1,1,1,2,2,2,3,3,3,4,4 }, grp[3] = { 4, 4, 8 };
+    if (mcs < -1 || mcs > 13 || (mhz != 5 && mhz != 10 && mhz != 20 && mhz != 40)) return 0;
+    const int index = mcs + 2, shift = (mhz == 5 ? 2 : mhz == 10 ? 3 : 4) - (index == 0 ? 2 : index == 1 ? 1 : 0);
+    const uint32_t coded = (bits[mod[index]] * 288u) << shift, c = cr[index];
+    const uint32_t groups = (coded / 2304u + grp[c] - 1u) / grp[c];
+    const int bytes = (int)(coded * (c + 1u) / (c + 2u) / 8u) - 7 * (int)groups;
+    return bytes > 0 ? (int)((uint64_t)bytes * 64000u / (mhz == 40 ? 4234u : 5634u)) : 0;
+}
 /* Twice the pairs of code words a half burst has per 5 MHz (MCS -1 has one pair at 5 MHz as well), and 1/100 passes a pair up to which there
  * is enough for the next rate, with 1 dB to spare (fpvos_width.h's table). */
 static const struct { uint8_t pairs2, up; } k_fpvos_reserve[FPVOS_RATES] = { { 1, 140 }, { 2, 170 }, { 4, 185 }, { 4, 110 }, { 8, 170 }, { 8, 90 }, { 12, 0 } };

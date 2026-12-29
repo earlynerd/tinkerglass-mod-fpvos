@@ -16,5 +16,35 @@ the session follow tinkerglass-org/tinkerglass-mod-analog (MacieGx, yi5, LAP87
 and contributors) and earlynerd/tinkerglass-mod-open-ofdm (both
 AGPL-3.0-or-later).
 
+The CPU log (service/fpvos_cpu_account.h) is view/cpu_account.h of earlynerd/tinkerglass-mod-open-ofdm
+(GPL-2.0-or-later), changed to run only with the Debug row on.
+
+The menu icon (assets/icon.rgba) and the Select Aircraft row's picture (assets/tile.rgba) are made from the fpvOS
+wordmark of gehee/fpvOS (GPL-3.0), on its own dark background.
+
+The FPVOS OSD style's glyphs (assets/osd_fpvos.bin, GPL-3.0) are drawn by tools/hud/osd_fpvos from the vector
+glyphs of gehee/fpvOS (kestrel-gnd msp/betaflight_glyphs.cpp) and Chakra Petch SemiBold (SIL OFL,
+service/hud_font/OFL.txt).
+
+The OSD font (include/osd_font_bf.h, GPL-3.0-only) is betaflight-configurator's default.mcm as a C table, made by
+tools/make_osd_font.py of earlynerd/tinkerglass-mod-open-ofdm.
+
 Not affiliated with, authorized, or endorsed by DJI, Artosyn, Caddx, BETAFPV,
 or Skyzone.
+
+The idle screen (assets/idle_bg.bin, and its drawing in service/fpvos_hud.c) follows gehee/fpvOS and
+gehee/kestrel-gnd (GPL-3.0): the background is fpvOS's receiver picture
+(br-external/board/ascent-vrx-pro/rootfs-overlay/etc/kestrel/background.png), made 1920x1080 in 256 colours by
+tools/hud/bake_bg.py; the wordmark's size, places and shadows are kestrel-gnd's (hud/hud_idle.cpp).
+
+The Stats screen (service/fpvos_stats.c, service/fpvos_stats_page.c) is a port of gehee/kestrel-gnd's (GPL-3.0):
+its figures (build_stats) and its page (ui_lvgl/view_stats.cpp).
+
+Also ported from gehee/kestrel-gnd (GPL-3.0): the ARENA HUD (include/fpvos_arena.h, ui/arena.cpp), the HUD's
+spots and layout file (include/fpvos_layout.h, ui/canopy_slots.cpp), the buzzer's events and timing
+(include/fpvos_beep.h) and Where You Fly (service/fpvos_region.c, service/fpvos_region_data.c: region/zones.cpp,
+zones_data.cpp from tzdata, public domain, and fpv_rules.cpp's table of licence-exempt ranges). The camera stream
+recorder's telemetry file is in fpvOS's format.
+
+Reading the screen's clock (include/fpvos_panel_clock.h) takes the register layout and checks of view/trim.c of
+earlynerd/tinkerglass-mod-open-ofdm, from tinkerglass-mod-analog (AGPL-3.0-or-later).

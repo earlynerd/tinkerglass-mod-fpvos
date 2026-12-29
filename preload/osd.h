@@ -34,12 +34,18 @@ void record_start(const tg_host *host);
 void record_armed(int armed);
 int  record_runs(void);
 void record_step(int on);
+void record_toggle(void);
+int  record_failed(void);
 
 /* clip_poll.c: DJI's question for the last background clip, answered from memory during a session */
 void clip_poll_start(const tg_host *host);
 
 /* aircraft.c: the FPVOS row in Select Aircraft */
 void aircraft_start(const tg_host *host);
+
+/* beep.c: DJI's buzzer, on a thread of its own. start(): 0, or -1 without it. play(): an FPVOS_TONE_*, from any thread */
+int  beep_start(const tg_host *host);
+void beep_play(int tone);
 
 /* guard.c */
 void guard_start(const tg_host *host);

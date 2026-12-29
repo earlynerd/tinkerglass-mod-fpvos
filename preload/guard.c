@@ -105,22 +105,44 @@ static void flying_step(const char *path) {
 
 static void *guard_thread(void *arg) {
     (void)arg;
-    char radio[256], lock[256], flying[256], status[256];
+    char radio[256], lock[256], flying[256], status[256], recording[320], failed[320], asked[320];
     if (file(radio, sizeof radio, TG_FPVOS_RADIO_FILE) || file(lock, sizeof lock, TG_FPVOS_LOCK_FILE) ||
-        file(flying, sizeof flying, TG_FPVOS_FLYING_FILE) || file(status, sizeof status, TG_HOME_STATUS)) return NULL;
+        file(flying, sizeof flying, TG_FPVOS_FLYING_FILE) || file(status, sizeof status, TG_HOME_STATUS) ||
+        file(recording, sizeof recording, TG_FPVOS_RECORDING_FILE) ||
+        file(failed, sizeof failed, TG_FPVOS_REC_FAILED_FILE) ||
+        file(asked, sizeof asked, TG_FPVOS_REC_REQUEST_FILE)) return NULL;
     (void)unlink(flying);
+    (void)unlink(recording);
+    (void)unlink(failed);
+    (void)unlink(asked);
     if (!fpvos_lock_held(lock)) (void)unlink(status); /* why an earlier session failed */
-    int ui = 0;
+    int ui = 0, recorded = 0;
     for (;;) {
         if (!ui && stock_osd_start(H) == 0) {
             ui = 1;
-            record_start(H);
+            if (TG_OSD_UI_ENABLED) record_start(H);
         }
         const int on = fpvos_lock_held(lock);
         stock_osd_session(on);
         if (ui) {
             stock_osd_watch();
-            record_step(on);
+            if (TG_OSD_UI_ENABLED) {
+                record_step(on);
+                if (unlink(asked) == 0 && on) record_toggle(); /* from fpvos_view's menu */
+                if (record_failed() && on) {
+                    const int fd = open(failed, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+                    if (fd >= 0) close(fd);
+                }
+                const int now_recording = on && record_runs();
+                if (now_recording != recorded) {
+                    recorded = now_recording;
+                    if (!recorded) (void)unlink(recording);
+                    else {
+                        const int fd = open(recording, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+                        if (fd >= 0) close(fd);
+                    }
+                }
+            }
         }
         flying_step(flying);
         restore_step(radio, lock);

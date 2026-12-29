@@ -33,6 +33,7 @@
 #include "fpvos_hz.h"
 #include "fpvos_lead.h"
 #include "fpvos_panel.h"
+#include "fpvos_picture.h"
 #include "fpvos_sps.h"
 #include "panel_out.h"
 #include "tg_contract.h"
@@ -62,6 +63,11 @@
 #define FRM_PLANES    0xb0u
 
 #define PIXFMT_NV12   2u
+/* The layer over the video, as tinkerglass's mods/pcdisplay uses it on the Goggles 3: GFX1, straight-alpha BGRA (a uint32 of
+ * 0xAARRGGBB). Not yet seen on the N3. */
+#define PIXFMT_ARGB8  20015u
+#define PLANE_GFX1    6
+#define N_OVER_BUFS   3
 #define PANEL_W       1920
 #define PANEL_H       1080
 #define PLANE_VIDEO0  4
@@ -70,6 +76,7 @@
 #define N_FRAME_BUFS  12
 #define N_WAITING     3  /* pictures that wait for their refresh */
 #define N_BIG_BUFS    7  /* enlarged pictures: those, on the panel, the next, one being made, and one to spare */
+#define N_SCALED      (2 * N_BIG_BUFS) /* the 2D engine's: the enlarged ones, then the box's (fpvos_video_slot) */
 #define STRM_BUF_SZ   (1u << 20)
 #define N_TIMINGS     128 /* two seconds of pictures */
 #define N_ARRIVED     16  /* pictures ready between two refreshes */
@@ -140,6 +147,7 @@ static struct {
     int (*push_frame)(void *disp, int8_t plane, void *fb);
     int (*blending_set)(void *disp, int8_t plane, void *cfg);
     int (*wait_sync)(void *disp); /* may be missing */
+    int (*mem_sync)(void *mem, uint32_t dir); /* may be missing */
 } H;
 
 /* The HAL has one decoder per registered name, and a name opens once: one for whole pictures, one for each strip */
@@ -169,6 +177,12 @@ typedef struct { void *fb[FPVOS_STRIPS_MAX]; uint64_t pts; unsigned have; } stri
 struct fpvos_video_out {
     int hide_fd;
     int ui_shown;       /* the lease lets the UI show over the picture */
+    int keys;           /* FPVOS_KEYS_*: the buttons the lease keeps from the UI. Both under lease_mu */
+    pthread_mutex_t lease_mu;
+    void *over[N_OVER_BUFS], *over_va[N_OVER_BUFS];
+    int8_t over_plane;  /* -1: no layer */
+    int over_next;
+    fpvos_ink over_stale[N_OVER_BUFS]; /* where each buffer differs from the picture given last */
     void *disp_dev, *disp, *ion, *vdec;
     int8_t plane;
     int w, h, stride;
@@ -190,15 +204,21 @@ struct fpvos_video_out {
     uint32_t ready_n;     /* pictures since the last refresh, and the newest of them. Under mu */
     uint64_t ready_pts, ready_us;
 
-    /* 720 and 864 rows: a thread enlarges the newest picture (fpvos_enlarge.h), the display gets that. Under mu but for `enlarge`. */
+    /* 720 and 864 rows (and Picture Size < 100): a thread enlarges/scales the newest picture (fpvos_enlarge.h). Under mu but for `enlarge`. */
     int big;
     fpvos_enlarge enlarge;
+    int big_w, big_h;     /* what it makes */
     uint32_t big_limit;   /* bench: the engine "fails" after so many */
+    int engine;           /* the 2D engine is open */
+    int slot_on, slot_x, slot_y, slot_failed; /* under mu: the box */
+    int at_x, at_y;       /* where the layer is */
     pthread_cond_t big_cv;
     int helpers;          /* threads that run: this one, and the one that waits for refreshes */
     void *todo;           /* decoded, waiting */
-    void *big_frame[N_BIG_BUFS], *big_va[N_BIG_BUFS];
-    int big_busy[N_BIG_BUFS];
+    void *big_frame[N_SCALED], *big_va[N_SCALED];
+    int big_busy[N_SCALED];
+    uint32_t big_freed[N_SCALED], big_frees; /* when each came back, in order of coming back */
+    atomic_uint out_of_order; /* returns that also took older pictures back */
 
     /* the panel locked to the camera; under mu but for `panel`, which is the refresh thread's */
     panel_out panel;
@@ -299,6 +319,8 @@ static int hal_load_once(int decoders) {
 #undef SYM
     void *tg_ = dlsym(hh, "duss_hal_display_wait_sync_signal");
     memcpy(&H.wait_sync, &tg_, sizeof tg_);
+    void *ms = dlsym(hh, "duss_hal_mem_sync");
+    memcpy(&H.mem_sync, &ms, sizeof ms);
 
     void *av = dlsym(vc, "duss_hal_attach_vdec");
     void *dv = dlsym(vc, "duss_hal_detach_vdec");
@@ -328,9 +350,32 @@ static int hal_load_once(int decoders) {
     return 0;
 }
 
-static void lease_line(char *out, size_t cap, int alpha) {
-    /* always the same length: core.display may read it at any time */
-    snprintf(out, cap, "%d alpha=%03d\n", (int)getpid(), alpha);
+#define LEASE_LEN 64
+
+/* Always the same length: core.display may read it at any time. keys=: what it keeps from the UI. */
+static void lease_line(char out[LEASE_LEN + 1], int alpha, int keys) {
+    int n = snprintf(out, LEASE_LEN, "%d alpha=%03d", (int)getpid(), alpha);
+    if (keys == FPVOS_KEYS_OK)
+        n += snprintf(out + n, (size_t)(LEASE_LEN - n), " keys=%d,%d,%d", TG_KEY_OK_CODE, TG_KEY_BACK_CODE,
+                      TG_KEY_UP_CODE); /* up: DJI's camera settings, which mean nothing here */
+    else if (keys == FPVOS_KEYS_MENU)
+        n += snprintf(out + n, (size_t)(LEASE_LEN - n), " keys=%d,%d,%d,%d,%d,%d", TG_KEY_OK_CODE, TG_KEY_BACK_CODE,
+                      TG_KEY_UP_CODE, TG_KEY_DOWN_CODE, TG_KEY_LEFT_CODE, TG_KEY_RIGHT_CODE);
+    memset(out + n, ' ', (size_t)(LEASE_LEN - n));
+    out[LEASE_LEN - 1] = '\n';
+    out[LEASE_LEN] = 0;
+}
+
+/* lease_mu is held. An open menu hides the UI, which would otherwise draw over it. */
+static int lease_write(fpvos_video_out *v, int ui_shown, int keys) {
+    char msg[LEASE_LEN + 1];
+    /* unseen is an alpha of 1: core.display takes every button from a UI at 0 */
+    const int alpha = keys == FPVOS_KEYS_MENU || ui_shown == FPVOS_UI_HIDDEN ? 0 : ui_shown == FPVOS_UI_SHOWN ? 255 : 1;
+    lease_line(msg, alpha, keys);
+    if (pwrite(v->hide_fd, msg, LEASE_LEN, 0) != LEASE_LEN) return -1;
+    v->ui_shown = ui_shown;
+    v->keys = keys;
+    return 0;
 }
 
 static int gui_hide_begin(void) {
@@ -346,9 +391,9 @@ static int gui_hide_begin(void) {
         close(fd);
         return -1;
     }
-    char msg[64];
-    lease_line(msg, sizeof msg, 0);
-    if (ftruncate(fd, 0) == 0) (void)write(fd, msg, strlen(msg));
+    char msg[LEASE_LEN + 1];
+    lease_line(msg, 0, FPVOS_KEYS_NONE);
+    if (ftruncate(fd, 0) == 0) (void)write(fd, msg, LEASE_LEN);
 
     for (int i = 0; i < 50; i++) {
         if (access(ack_path, F_OK) == 0) return fd;
@@ -359,12 +404,80 @@ static int gui_hide_begin(void) {
     return -1;
 }
 
-void fpvos_video_show_ui(fpvos_video_out *v, int show) {
-    if (!v || v->hide_fd < 0 || v->ui_shown == !!show) return;
-    char msg[64];
-    lease_line(msg, sizeof msg, show ? 255 : 0);
-    const ssize_t n = (ssize_t)strlen(msg);
-    if (pwrite(v->hide_fd, msg, (size_t)n, 0) == n) v->ui_shown = !!show;
+void fpvos_video_show_ui(fpvos_video_out *v, int show) { /* FPVOS_UI_* */
+    if (!v || v->hide_fd < 0) return;
+    pthread_mutex_lock(&v->lease_mu);
+    if (v->ui_shown != show) (void)lease_write(v, show, v->keys);
+    pthread_mutex_unlock(&v->lease_mu);
+}
+
+void fpvos_video_claim_keys(fpvos_video_out *v, int keys) {
+    if (!v || v->hide_fd < 0) return;
+    pthread_mutex_lock(&v->lease_mu);
+    if (v->keys != keys) (void)lease_write(v, v->ui_shown, keys);
+    pthread_mutex_unlock(&v->lease_mu);
+}
+
+/* ---- the layer over the video ---- */
+
+/* its buffers are ours to reuse in turn: nothing to take back */
+static int on_over_pop(void *inst, int8_t plane, void *fb, void *user) {
+    (void)inst; (void)plane; (void)fb; (void)user;
+    return 0;
+}
+
+int fpvos_video_overlay_open(fpvos_video_out *v) {
+    if (!v || !v->ion || v->over_plane >= 0) return -1;
+    int8_t plane = PLANE_GFX1;
+    if (H.aquire_plane(v->disp, ACQUIRE_MODE, &plane) != 0) return -1;
+    disp_blend_t b = { .enable = 1, .glb_alpha_val = 255, .order = 1 }; /* by each pixel's alpha, over VIDEO0, under the UI */
+    if (plane != PLANE_GFX1 || H.blending_set(v->disp, plane, &b) != 0 || H.reg_pop_cb(v->disp, plane, on_over_pop, NULL) != 0)
+        goto fail;
+    const uint32_t size = PANEL_W * PANEL_H * 4;
+    for (int i = 0; i < N_OVER_BUFS; i++) {
+        void *f = calloc(1, FRM_DESC_SZ);
+        if (!f || H.mem_alloc(v->ion, (void **)((uint8_t *)f + FRM_MEM), size, 0x80, 0, 0) != 0 ||
+            H.mem_map(PTR(f, FRM_MEM), &v->over_va[i]) != 0 || !v->over_va[i]) {
+            free(f);
+            goto fail;
+        }
+        U32(f, FRM_FMT) = PIXFMT_ARGB8;
+        U32(f, FRM_W) = PANEL_W;
+        U32(f, FRM_H) = PANEL_H;
+        U32(f, FRM_STRIDE) = PANEL_W * 4;
+        U32(f, FRM_LUMA_H) = PANEL_H;
+        U32(f, FRM_VALID_A) = size;
+        U32(f, FRM_PLANES) = 1u;
+        v->over[i] = f;
+        fpvos_ink_full(&v->over_stale[i]);
+    }
+    v->over_plane = plane;
+    return 0;
+fail: /* what was allocated goes with the process */
+    (void)H.release_plane(v->disp, plane);
+    return -1;
+}
+
+static int overlay_push(fpvos_video_out *v, const uint32_t *argb, const fpvos_ink *dirty) {
+    _Static_assert(PANEL_W == FPVOS_INK_W && PANEL_H == FPVOS_INK_H, "fpvos_layers.h is for another screen");
+    if (!v || v->over_plane < 0) return -1;
+    /* in turn: at a few pictures a second, or 30 of the panels moving, the one before last is long off the panel */
+    const int i = v->over_next;
+    v->over_next = (i + 1) % N_OVER_BUFS;
+    for (int k = 0; k < N_OVER_BUFS; k++) {
+        if (dirty) fpvos_ink_or(&v->over_stale[k], dirty);
+        else fpvos_ink_full(&v->over_stale[k]);
+    }
+    fpvos_ink_copy(v->over_va[i], argb, &v->over_stale[i]);
+    fpvos_ink_reset(&v->over_stale[i]);
+    if (H.mem_sync && H.mem_sync(PTR(v->over[i], FRM_MEM), 1) != 0) return -1;
+    return H.push_frame(v->disp, v->over_plane, v->over[i]) == 0 ? 0 : -1;
+}
+
+int fpvos_video_overlay_show(fpvos_video_out *v, const uint32_t *argb) { return overlay_push(v, argb, NULL); }
+
+int fpvos_video_overlay_show_dirty(fpvos_video_out *v, const uint32_t *argb, const fpvos_ink *dirty) {
+    return overlay_push(v, argb, dirty);
 }
 
 static void gui_hide_end(int fd) {
@@ -388,15 +501,16 @@ static void queue_frame_return(fpvos_video_out *v, void *fb) {
 
 /* The display does not need it any more */
 static void release_shown(fpvos_video_out *v, void *fb) {
-    for (int i = 0; v->big && i < N_BIG_BUFS; i++) {
+    for (int i = 0; fb && i < N_SCALED; i++) {
         if (v->big_frame[i] != fb) continue;
         pthread_mutex_lock(&v->mu);
         v->big_busy[i] = 0;
+        v->big_freed[i] = ++v->big_frees;
         pthread_cond_broadcast(&v->big_cv);
         pthread_mutex_unlock(&v->mu);
         return;
     }
-    for (int i = 0; v->strips_n && i < N_JOINED; i++) {
+    for (int i = 0; fb && i < N_JOINED; i++) {
         if (v->joined[i] != fb) continue;
         pthread_mutex_lock(&v->mu);
         v->joined_busy[i] = 0;
@@ -488,6 +602,7 @@ static int on_disp_pop(void *inst, int8_t plane, void *fb, void *user) {
         }
     }
     pthread_mutex_unlock(&v->mu);
+    if (nrel > 1) atomic_fetch_add(&v->out_of_order, 1u);
 
     for (int i = 0; i < nrel; i++) release_shown(v, rel[i]);
     return 0;
@@ -507,6 +622,23 @@ static int cb_strm_empty(void *user, void *desc) {
 static int cb_frame_start(void *user, void *desc) {
     (void)user; (void)desc;
     return 0;
+}
+
+static int place_at(fpvos_video_out *v, int x, int y);
+
+/* Before a picture goes to the display: the layer where this kind of picture belongs */
+static void move_layer(fpvos_video_out *v, const void *fb) {
+    int x = -1, y = -1;
+    pthread_mutex_lock(&v->mu);
+    for (int i = N_BIG_BUFS; i < N_SCALED; i++)
+        if (v->big_frame[i] == fb) x = v->slot_x, y = v->slot_y;
+    pthread_mutex_unlock(&v->mu);
+    if (x < 0) {
+        const int w = (int)U32(fb, FRM_W), h = (int)U32(fb, FRM_H);
+        x = w < PANEL_W ? ((PANEL_W - w) / 2) & ~1 : 0;
+        y = h < PANEL_H ? ((PANEL_H - h) / 2) & ~1 : 0;
+    }
+    if (x != v->at_x || y != v->at_y) (void)place_at(v, x, y);
 }
 
 /* Hands a picture that is ready since `now` to the display */
@@ -532,6 +664,7 @@ static void show_picture(fpvos_video_out *v, void *desc, uint64_t pts, uint64_t 
     }
     pthread_mutex_unlock(&v->mu);
 
+    move_layer(v, desc);
     if (slot < 0 || H.push_frame(v->disp, v->plane, desc) != 0) {
         if (slot >= 0) {
             pthread_mutex_lock(&v->mu);
@@ -761,6 +894,15 @@ uint32_t fpvos_video_lead(fpvos_video_out *v, uint32_t *period_q8, uint32_t *anc
     return seq;
 }
 
+void fpvos_video_rates(fpvos_video_out *v, double *camera_hz, double *camera_s, double *screen_hz, double *screen_s) {
+    *camera_hz = *camera_s = *screen_hz = *screen_s = 0.0;
+    if (!v) return;
+    pthread_mutex_lock(&v->mu);
+    *camera_hz = fpvos_hz_of(&v->camera_hz), *camera_s = fpvos_hz_over(&v->camera_hz);
+    *screen_hz = fpvos_hz_of(&v->screen_hz), *screen_s = fpvos_hz_over(&v->screen_hz);
+    pthread_mutex_unlock(&v->mu);
+}
+
 void fpvos_video_captured(fpvos_video_out *v, uint64_t pts_us, uint64_t capture_us) {
     if (!v) return;
     pthread_mutex_lock(&v->mu);
@@ -781,8 +923,7 @@ int fpvos_video_panel_reset(void) {
     return r ? 1 : 0;
 }
 
-/* Where on the panel a picture of this size goes: the middle */
-static int place(fpvos_video_out *v, int w, int h) {
+static int place_at(fpvos_video_out *v, int x, int y) {
     disp_blend_t b = {
         .enable = 1,
         .glb_alpha_en = 1,
@@ -790,10 +931,25 @@ static int place(fpvos_video_out *v, int w, int h) {
         .alg = 0,
         .order = 0,
         .pos = 0,
-        .hoffset = (w < PANEL_W) ? (((PANEL_W - w) / 2) & ~1) : 0,
-        .voffset = (h < PANEL_H) ? (((PANEL_H - h) / 2) & ~1) : 0,
+        .hoffset = x,
+        .voffset = y,
     };
+    v->at_x = x, v->at_y = y;
     return H.blending_set(v->disp, v->plane, &b);
+}
+
+/* Where on the panel a picture of this size goes: the middle */
+static int place(fpvos_video_out *v, int w, int h) {
+    return place_at(v, w < PANEL_W ? ((PANEL_W - w) / 2) & ~1 : 0, h < PANEL_H ? ((PANEL_H - h) / 2) & ~1 : 0);
+}
+
+int fpvos_video_slot(fpvos_video_out *v, int on, int x, int y) {
+    if (!v) return 0;
+    pthread_mutex_lock(&v->mu);
+    v->slot_on = on, v->slot_x = x, v->slot_y = y;
+    const int can = v->engine && !v->slot_failed;
+    pthread_mutex_unlock(&v->mu);
+    return can;
 }
 
 static void strips_fail(fpvos_video_out *v, const char *why) {
@@ -846,39 +1002,49 @@ static void join_strips(fpvos_video_out *v) {
     pthread_mutex_lock(&v->mu);
 }
 
-/* Puts strips together and enlarges, whichever of the two is wanted */
+/* Puts strips together and enlarges/scales, whichever is wanted */
 static void *enlarge_worker(void *arg) {
     fpvos_video_out *v = arg;
     int failed = 0;
     pthread_mutex_lock(&v->mu);
     while (!atomic_load(&v->stop)) {
         join_strips(v);
-        const int big = v->big && !failed;
+        const int slot = v->slot_on && !v->slot_failed, big = v->big && !failed;
         int b = -1;
-        for (int i = 0; v->todo && big && i < N_BIG_BUFS && b < 0; i++) if (!v->big_busy[i]) b = i;
-        if (!v->todo || (big && b < 0)) {
+        /* The longest free: one that only just came back may still be on the panel, and writing into it tears the picture */
+        for (int i = slot ? N_BIG_BUFS : 0, end = i + N_BIG_BUFS; v->todo && (slot || big) && i < end; i++)
+            if (v->big_frame[i] && !v->big_busy[i] && (b < 0 || v->big_freed[i] < v->big_freed[b])) b = i;
+        if (!v->todo || (b < 0 && (slot || big))) {
             pthread_cond_wait(&v->big_cv, &v->mu);
             continue;
         }
         void *from = v->todo;
         v->todo = NULL;
-        if (big) v->big_busy[b] = 1;
+        if (b >= 0) v->big_busy[b] = 1;
         pthread_mutex_unlock(&v->mu);
         const uint64_t pts = U64(from, FRM_PTS);
-        if (big) failed = v->enlarge.n == v->big_limit ? -1 : fpvos_enlarge_picture(&v->enlarge, v->big_frame[b], from);
+        int made = 0;
+        if (b >= 0) {
+            const int r = !slot && v->enlarge.n == v->big_limit ? -1 :
+                fpvos_enlarge_picture_to(&v->enlarge, v->big_frame[b], from, slot ? FPVOS_SLOT_W : v->big_w, slot ? FPVOS_SLOT_H : v->big_h);
+            made = !r;
+            if (r) {
+                fprintf(stderr, "video_out: the 2D engine fails (%d), %s\n", r, slot ? "no picture in the box" : "the picture stays small");
+                pthread_mutex_lock(&v->mu);
+                if (slot) v->slot_failed = 1;
+                else failed = 1;
+                pthread_mutex_unlock(&v->mu);
+            }
+        }
         if (atomic_load(&v->stop)) { /* the display may be closed */
             pthread_mutex_lock(&v->mu);
             break;
         }
-        if (big && !failed) {
+        if (made) {
             release_shown(v, from);
             picture_ready(v, v->big_frame[b], pts, mono_us());
         } else { /* as it is, in the middle */
-            if (big) {
-                fprintf(stderr, "video_out: the 2D engine fails (%d), the picture stays small\n", failed);
-                (void)place(v, v->w, v->h);
-                release_shown(v, v->big_frame[b]);
-            }
+            if (b >= 0) release_shown(v, v->big_frame[b]);
             picture_ready(v, from, pts, mono_us());
         }
         pthread_mutex_lock(&v->mu);
@@ -906,7 +1072,11 @@ static int cb_frame_full(void *user, void *desc) {
         U32(desc, FRM_VALID_B) = (uint32_t)(v->stride * v->h / 2);
     }
 
-    if (!v->big) {
+    pthread_mutex_lock(&v->mu);
+    const int boxed = v->engine && v->slot_on && !v->slot_failed;
+    pthread_mutex_unlock(&v->mu);
+
+    if (!v->big && !boxed) {
         picture_ready(v, desc, U64(desc, FRM_PTS), now);
         return 0;
     }
@@ -1216,6 +1386,10 @@ int fpvos_video_submit_strip(fpvos_video_out *v, unsigned k, unsigned overlap, c
     return r;
 }
 
+static int g_picture = 100;
+
+void fpvos_video_picture_size(int percent) { g_picture = percent; }
+
 fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui, int strips) {
     if (strips < 2 || strips > FPVOS_STRIPS_MAX) strips = 0;
     if (width <= 0 || height <= 0 || hal_load_once(1 + strips) < 0) return NULL;
@@ -1225,6 +1399,8 @@ fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui
     v->hide_fd = -1;
     v->panel.guard = -1;
     v->plane = PLANE_VIDEO0;
+    v->over_plane = -1;
+    pthread_mutex_init(&v->lease_mu, NULL);
     v->w = width;
     v->h = height;
     v->codec = codec;
@@ -1239,10 +1415,12 @@ fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui
     const char *limit = getenv("FPVOS_ENLARGE"); /* bench: so many pictures, then as if the engine failed; 0: none */
     v->big_limit = limit ? (uint32_t)strtoul(limit, NULL, 0) : UINT32_MAX;
     const int big_w = fpvos_enlarge_width(width, height);
-    const int engine = (big_w || strips) && v->big_limit && fpvos_enlarge_open(&v->enlarge, g_hal_lib, big_w) == 0;
-    v->big = big_w && engine;
-    if (strips && !engine) strips_fail(v, "there is no 2D engine to put them together");
-    const int show_w = v->big ? big_w : width, show_h = v->big ? FPVOS_ENLARGE_TO_H : height;
+    v->engine = v->big_limit && fpvos_enlarge_open(&v->enlarge, g_hal_lib, big_w) == 0;
+    v->big = (big_w || g_picture < 100) && v->engine;
+    if (strips && !v->engine) strips_fail(v, "there is no 2D engine to put them together");
+    int show_w = width, show_h = height;
+    if (v->big) fpvos_picture_dims(big_w ? big_w : width, big_w ? FPVOS_ENLARGE_TO_H : height, g_picture, &show_w, &show_h);
+    v->big_w = show_w, v->big_h = show_h;
 
     if (hide_gui) {
         v->hide_fd = gui_hide_begin();
@@ -1286,6 +1464,16 @@ fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui
         }
     }
 
+    if (v->engine) { /* the Stats box's scaled frames */
+        const int bstride = align_up(FPVOS_SLOT_W, STRIDE_ALIGN), size = bstride * FPVOS_SLOT_H * 3 / 2;
+        for (int i = N_BIG_BUFS; i < N_SCALED; i++) {
+            void *f = v->big_frame[i] = make_frame(v, FPVOS_SLOT_W, FPVOS_SLOT_H, bstride, (uint32_t)align_up(size, (int)sysconf(_SC_PAGESIZE)), &v->big_va[i]);
+            if (!f) goto fail;
+            U32(f, FRM_VALID_A) = (uint32_t)(bstride * FPVOS_SLOT_H);
+            U32(f, FRM_VALID_B) = (uint32_t)(bstride * FPVOS_SLOT_H / 2);
+        }
+    }
+
     if (v->strips_n) {
         const int stride = align_up(width, STRIDE_ALIGN), size = stride * height * 3 / 2;
         for (int i = 0; i < N_JOINED; i++) {
@@ -1297,7 +1485,7 @@ fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui
     }
     if (pthread_create(&v->ret_thread, NULL, return_worker, v) != 0) goto fail;
     v->ret_started = 1;
-    if ((v->big || strips) && start_helper(v, enlarge_worker) != 0) goto fail;
+    if ((v->engine || strips) && start_helper(v, enlarge_worker) != 0) goto fail;
     if (H.wait_sync) (void)start_helper(v, refresh_worker);
     return v;
 
@@ -1365,7 +1553,9 @@ void fpvos_video_close(fpvos_video_out *v) {
         printf("video_out: %u pictures enlarged: %.2f ms on average, %.2f at worst\n", v->enlarge.n, (double)v->enlarge.us_sum / v->enlarge.n / 1e3, v->enlarge.us_worst / 1e3);
 
     if (v->ret_started) pthread_join(v->ret_thread, NULL);
+    if (atomic_load(&v->out_of_order)) printf("video_out: %u display returns also took older pictures back\n", atomic_load(&v->out_of_order));
     if (v->disp) {
+        if (v->over_plane >= 0) (void)H.release_plane(v->disp, v->over_plane);
         (void)H.release_plane(v->disp, v->plane);
         (void)H.display_close(v->disp_dev, &v->disp);
     }
@@ -1379,6 +1569,7 @@ void fpvos_video_close(fpvos_video_out *v) {
     pthread_cond_destroy(&v->ret_cv);
     pthread_cond_destroy(&v->strm_cv);
     pthread_cond_destroy(&v->big_cv);
+    pthread_mutex_destroy(&v->lease_mu);
     pthread_mutex_destroy(&v->mu);
     free(v->lead_run);
     free(v);

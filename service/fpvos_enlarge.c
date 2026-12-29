@@ -79,14 +79,14 @@ int fpvos_enlarge_rows(fpvos_enlarge *e, void *to, void *from, int w, int from_y
     return r ? r : (int)p.result;
 }
 
-int fpvos_enlarge_picture(fpvos_enlarge *e, void *to, void *from) {
+int fpvos_enlarge_picture_to(fpvos_enlarge *e, void *to, void *from, int w, int h) {
     const uint64_t t0 = mono_us();
     c2d_param p;
     memset(&p, 0, sizeof p);
     p.enable[0] = 1u;
     p.plane[0].frame = from;
     p.cap = C2D_OUT_WINDOW;
-    p.window = (c2d_rect){ 0u, 0u, e->width, FPVOS_ENLARGE_TO_H };
+    p.window = (c2d_rect){ 0u, 0u, (uint32_t)w, (uint32_t)h };
     p.format = C2D_NV12;
     p.one = 1u;
     p.out = to;
@@ -97,4 +97,8 @@ int fpvos_enlarge_picture(fpvos_enlarge *e, void *to, void *from) {
     e->us_sum += us;
     if (us > e->us_worst) e->us_worst = us;
     return 0;
+}
+
+int fpvos_enlarge_picture(fpvos_enlarge *e, void *to, void *from) {
+    return fpvos_enlarge_picture_to(e, to, from, (int)e->width, FPVOS_ENLARGE_TO_H);
 }

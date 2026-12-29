@@ -19,6 +19,11 @@
 #ifdef __linux__
 #include <sys/prctl.h>
 #endif
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
+
+#include <limits.h>
 
 #include "fpvos_view_internal.h"
 #include "fpvos_channels.h"
@@ -43,6 +48,41 @@ int fpvos_run_file(char *out, size_t cap, const char *name) {
     const int n = snprintf(out, cap, "%s/fpvos/%s", fpvos_run_root(), name);
     return n > 0 && (size_t)n < cap ? 0 : -1;
 }
+
+/* ---- the HUD's screen layer ---- */
+
+/* DJI's arhome service holds gfx1, the layer the HUD draws on: it is stopped for the session and started
+ * again after it, as tinkerglass's PC Display does. A supervisor that is killed leaves it stopped until a restart. */
+#if defined(__ANDROID__)
+static int g_arhome_stopped;
+
+static void arhome_pause(void) {
+    char v[PROP_VALUE_MAX] = "";
+    const char *off = getenv("FPVOS_HUD");
+    if (off && !strcmp(off, "0")) return;
+    if (__system_property_get(TG_FPVOS_ARHOME_PROP, v) <= 0 || strcmp(v, "1")) return; /* not ours to start again */
+    if (__system_property_get(TG_FPVOS_ARHOME_SVC, v) <= 0 || strcmp(v, "running")) return;
+    if (__system_property_set(TG_FPVOS_ARHOME_PROP, "0") != 0) {
+        printf("session: cannot stop dji_arhome: no HUD\n");
+        return;
+    }
+    g_arhome_stopped = 1;
+    for (int i = 0; i < 50; i++) {
+        if (__system_property_get(TG_FPVOS_ARHOME_SVC, v) > 0 && !strcmp(v, "stopped")) return;
+        usleep(100000);
+    }
+    printf("session: dji_arhome did not stop: the HUD may be missing\n");
+}
+
+static void arhome_resume(void) {
+    if (!g_arhome_stopped) return;
+    if (__system_property_set(TG_FPVOS_ARHOME_PROP, "1") != 0) printf("session: cannot start dji_arhome: restart the goggles\n");
+    else g_arhome_stopped = 0;
+}
+#else
+static void arhome_pause(void) {}
+static void arhome_resume(void) {}
+#endif
 
 /* ---- who has the radio ---- */
 
@@ -149,7 +189,38 @@ static void log_open(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
 }
 
-/* ---- settings (mod.json "config") ---- */
+/* ---- settings (mod.json "config" + hud.conf) ---- */
+
+static char g_hud_path[384];
+
+void fpvos_setting_hud(const char *data_dir) {
+    if (data_dir && *data_dir) snprintf(g_hud_path, sizeof g_hud_path, "%s/hud.conf", data_dir);
+    else g_hud_path[0] = 0;
+}
+
+static long hud_value(const char *key) {
+    if (!g_hud_path[0]) return LONG_MIN;
+    const size_t n = strlen(key);
+    FILE *f = fopen(g_hud_path, "re");
+    if (!f) return LONG_MIN;
+    char line[128];
+    long val = LONG_MIN;
+    while (fgets(line, sizeof line, f)) {
+        if (strncmp(line, key, n) == 0 && line[n] == '=') {
+            char *end = NULL;
+            long v = strtol(line + n + 1u, &end, 10);
+            if (end != line + n + 1u) val = v;
+            break;
+        }
+    }
+    fclose(f);
+    return val;
+}
+
+int fpvos_setting_picture(void) {
+    const long v = hud_value("picture_size");
+    return v >= 60 && v <= 100 ? (int)v : 100;
+}
 
 /* What the file says for `key`, "" if nothing */
 static const char *setting(const char *key, char *line, size_t cap) {
@@ -163,6 +234,8 @@ static const char *setting(const char *key, char *line, size_t cap) {
 }
 
 int fpvos_setting_width(void) {
+    const long hv = hud_value("width");
+    if (hv == 5 || hv == 10 || hv == 20 || hv == 40) return (int)hv;
     char line[128];
     const int mhz = fpvos_width_parse(setting(TG_FPVOS_WIDTH_KEY, line, sizeof line));
     return mhz ? mhz : TG_FPVOS_WIDTH_DEFAULT_MHZ;
@@ -215,6 +288,13 @@ fpvos_air_want fpvos_setting_air(void) {
 }
 
 int fpvos_setting_video(ar8030_picture_mode *m) {
+    const long hv = hud_value("mode");
+    if (hv > 0) {
+        m->width = (uint32_t)hv >> 19;
+        m->height = (uint32_t)hv >> 8 & 0x7ffu;
+        m->fps = (uint32_t)hv & 0xffu;
+        if (m->width >= 320u && m->width <= 1920u && m->height >= 240u && m->height <= 1080u && m->fps >= 1u) return 1;
+    }
     char line[128];
     const char *s = data_line(TG_FPVOS_VIDEO_FILE, line, sizeof line);
     const int row = fpvos_video_parse(s, strlen(s));
@@ -223,24 +303,33 @@ int fpvos_setting_video(ar8030_picture_mode *m) {
 }
 
 int fpvos_setting_max_mcs(void) {
+    const long hv = hud_value("max_mcs");
+    if (hv == 3 || hv == 5 || hv == 6 || hv == 8) return (int)hv;
+    if (hv == 0) return -1;
     static const fpvos_choice k[] = { { "MCS 8", 8 }, { "MCS 6", 6 }, { "MCS 5", 5 }, { "MCS 3", 3 }, { "MCS 0", 0 }, { NULL, 0 } };
     char line[128];
     return fpvos_choice_parse(k, setting(TG_FPVOS_MAX_MCS_KEY, line, sizeof line), -1);
 }
 
 int fpvos_setting_profile(void) {
+    const long hv = hud_value("link_profile");
+    if (hv == FPVOS_PROFILE_BALANCED || hv == FPVOS_PROFILE_LOW || hv == FPVOS_PROFILE_QUALITY) return (int)hv;
     static const fpvos_choice k[] = { { "Low latency", FPVOS_PROFILE_LOW }, { "Quality", FPVOS_PROFILE_QUALITY }, { NULL, 0 } };
     char line[128];
     return fpvos_choice_parse(k, setting(TG_FPVOS_PROFILE_KEY, line, sizeof line), FPVOS_PROFILE_BALANCED);
 }
 
 int fpvos_setting_strips(void) {
+    const long hv = hud_value("strips");
+    if (hv >= 1 && hv <= 4) return (int)hv;
     static const fpvos_choice k[] = { { "Off", 1 }, { "3", 3 }, { "4", 4 }, { NULL, 0 } };
     char line[128];
     return fpvos_choice_parse(k, setting(TG_FPVOS_STRIPS_KEY, line, sizeof line), 2);
 }
 
 int fpvos_setting_sync(void) {
+    const long hv = hud_value("refresh_sync");
+    if (hv >= 0 && hv <= 2) return (int)hv;
     char line[128];
     return *setting(TG_FPVOS_SYNC_KEY, line, sizeof line) != '0';
 }
@@ -390,6 +479,7 @@ static pid_t child_start(const char *assets, int channel, int pair, const ar8030
         execv("/proc/self/exe", argv);
         _exit(127);
     }
+    (void)setenv("FPVOS_RESTARTED", "1", 1); /* the next receiver of this session plays no start-up tune */
     return pid;
 }
 
@@ -429,6 +519,8 @@ static const char *end_text(int code) {
     case FPVOS_END_SCREEN:      return "The screen is in use";
     case FPVOS_END_SETTING:     return "Another setting";
     case FPVOS_END_NO_MODE:     return "The air unit has no such video mode";
+    case FPVOS_END_MOVED:       return "Changing channel";
+    case FPVOS_END_BIND:        return "Pairing changed";
     default:                    return "The receiver crashed";
     }
 }
@@ -450,11 +542,13 @@ int cmd_session(int argc, char **argv) {
 
     char channel_file[320] = "";
     (void)left(); /* meant for an earlier one */
+    fpvos_setting_hud(assets);
     (void)fpvos_run_file(channel_file, sizeof channel_file, TG_FPVOS_CHANNEL_FILE);
     const char *name = pair ? "Pairing" : "Looking for the air unit";
 
     fpvos_session_policy policy = { 0 };
     const char *detail = name;
+    arhome_pause();
     int code = FPVOS_END_STOPPED, again = 1;
     ar8030_picture_mode mode, missing = { 0 }; /* missing: the air unit does not have it */
     while (again && !g_stop) {
@@ -474,13 +568,15 @@ int cmd_session(int argc, char **argv) {
         if (g_stop) break;
         again = fpvos_session_again(&policy, code, mono_ms() - t0);
         detail = end_text(code);
-        if (code == FPVOS_END_LOST || code == FPVOS_END_NO_MODE) pair = 0; /* it was heard and has had its replies */
+        if (code == FPVOS_END_LOST || code == FPVOS_END_NO_MODE || code == FPVOS_END_MOVED) pair = 0; /* it was heard and has had its replies */
+        if (code == FPVOS_END_BIND) pair = !pair;
         if (code == FPVOS_END_NO_MODE) missing = mode; /* rather another picture than none */
         if (code == FPVOS_END_SETTING) memset(&missing, 0, sizeof missing); /* chosen anew: worth another try */
         printf("session: the receiver ended with %d: %s%s\n", code, code ? detail : "stopped", again ? ", again" : "");
         fpvos_session_log_cap();
     }
 
+    arhome_resume();
     (void)unlink(channel_file);
 
     /* A child that crashed or was killed left our firmware on the radio */

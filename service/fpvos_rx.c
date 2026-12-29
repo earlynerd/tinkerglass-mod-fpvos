@@ -1639,6 +1639,8 @@ fpvos_rx *fpvos_rx_create(const fpvos_rx_config *cfg) {
         rx->vstream.on_strip = cfg->on_strip;
     }
     ar8030_osd_init(&rx->osd);
+    rx->osd.on_msp = cfg->on_msp;
+    rx->osd.msp_ctx = cfg->cb_ctx;
 
     int ok = 1;
     for (size_t r = 0u; r < FPVOS_LDPC_SETS; r++) ok = ldpc_set_make(rx, r) == 0 && ok;
@@ -2004,6 +2006,14 @@ const ar8030_rhythm_tracker *fpvos_rx_rhythm(const fpvos_rx *rx) {
 
 const ar8030_osd_parser *fpvos_rx_osd(const fpvos_rx *rx) {
     return rx ? &rx->osd : NULL;
+}
+
+ar8030_fc fpvos_rx_take_fc(fpvos_rx *rx) {
+    ar8030_fc f = { 0 };
+    if (!rx) return f;
+    f = rx->osd.fc;
+    rx->osd.fc.heard = 0u;
+    return f;
 }
 
 ar8030_picture_mode fpvos_rx_picture_mode(const fpvos_rx *rx) {
