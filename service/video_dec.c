@@ -53,7 +53,8 @@ int video_dec_symbols(void *hal, void *vcodec) {
 
 int video_dec_here(void) {
     const char *e = getenv(VIDEO_DEC_ENV);
-    return (e && !strcmp(e, "here")) || !L.get_fd || !L.import_fd;
+    if (!e || strcmp(e, "child") != 0) return 1;
+    return !L.get_fd || !L.import_fd;
 }
 
 /* ---- messages ---- */

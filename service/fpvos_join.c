@@ -148,7 +148,7 @@ typedef struct {
     pthread_cond_t   au_cv;
     pthread_mutex_t  rx_mu;         /* guards rx (push_slot vs rhythm/stat reads) */
     uint8_t         *rxq;
-    uint32_t         rxq_head, rxq_tail, rxq_ovf;
+    uint32_t         rxq_cap, rxq_head, rxq_tail, rxq_ovf;
     pthread_mutex_t  q_mu;
     pthread_cond_t   q_cv;
     int              rx_done;
@@ -809,8 +809,9 @@ static void *join_rx_worker(void *arg) {
             pthread_mutex_unlock(&c->q_mu);
             break;
         }
-        const uint8_t *slot = c->rxq + (size_t)(c->rxq_tail % JOIN_RXQ_SLOTS) * S2_FIQ_SLOT_BYTES;
-        int64_t arrival = c->rxq_ns[c->rxq_tail % JOIN_RXQ_SLOTS];
+        const uint32_t idx = c->rxq_tail % c->rxq_cap;
+        const uint8_t *slot = c->rxq + (size_t)idx * S2_FIQ_SLOT_BYTES;
+        int64_t arrival = c->rxq_ns[idx];
         pthread_mutex_unlock(&c->q_mu);
         pthread_mutex_lock(&c->rx_mu);
         (void)fpvos_rx_push_slot_at(c->rx, slot, arrival);
@@ -829,16 +830,40 @@ static void *join_rx_worker(void *arg) {
     return NULL;
 }
 
+static void join_rxq_resize(join_ctx *c, uint32_t slots) {
+    /* Called between lock and duplex streams (no producer running); wait for rx_thr to finish draining. */
+    for (;;) {
+        pthread_mutex_lock(&c->q_mu);
+        if (c->rxq_head == c->rxq_tail || c->rx_done) {
+            if (c->rxq_cap != slots) {
+                uint8_t *p = malloc((size_t)slots * S2_FIQ_SLOT_BYTES);
+                if (p) {
+                    free(c->rxq);
+                    c->rxq = p;
+                    c->rxq_cap = slots;
+                    c->rxq_head = c->rxq_tail = 0u;
+                }
+            }
+            pthread_mutex_unlock(&c->q_mu);
+            return;
+        }
+        pthread_mutex_unlock(&c->q_mu);
+        usleep(1000);
+    }
+}
+
 static void join_enqueue(join_ctx *c, const uint8_t *slot) {
     pthread_mutex_lock(&c->q_mu);
+    const uint32_t lim = c->rxq_live && JOIN_RXQ_LIVE < c->rxq_cap ? JOIN_RXQ_LIVE : c->rxq_cap;
     uint32_t fill = (uint32_t)(c->rxq_head - c->rxq_tail);
-    if (fill >= (c->rxq_live ? JOIN_RXQ_LIVE : JOIN_RXQ_SLOTS)) c->rxq_skip = 1;
+    if (fill >= lim) c->rxq_skip = 1;
     else if (!c->rxq_live || fill <= JOIN_RXQ_RESUME) c->rxq_skip = 0;
     if (c->rxq_skip) {
         c->rxq_ovf++;
     } else {
-        s2_fiq_slot_copy(c->rxq + (size_t)(c->rxq_head % JOIN_RXQ_SLOTS) * S2_FIQ_SLOT_BYTES, slot);
-        c->rxq_ns[c->rxq_head % JOIN_RXQ_SLOTS] = fpvos_rx_host_ns();
+        const uint32_t idx = c->rxq_head % c->rxq_cap;
+        s2_fiq_slot_copy(c->rxq + (size_t)idx * S2_FIQ_SLOT_BYTES, slot);
+        c->rxq_ns[idx] = fpvos_rx_host_ns();
         c->rxq_head++;
         if (fill + 1u > c->rxq_most) c->rxq_most = fill + 1u;
         pthread_cond_signal(&c->q_cv);
@@ -3022,7 +3047,8 @@ int cmd_join(int argc, char **argv) {
     pthread_mutex_init(&c->au_mu, NULL);
     pthread_cond_init(&c->au_cv, NULL);
     c->burst = calloc(1u, FPVOS_SLOT_MSG_AT);
-    c->rxq = malloc((size_t)JOIN_RXQ_SLOTS * S2_FIQ_SLOT_BYTES);
+    c->rxq_cap = JOIN_RXQ_SLOTS;
+    c->rxq = malloc((size_t)c->rxq_cap * S2_FIQ_SLOT_BYTES);
     int mem_ok = c->burst && c->rxq;
 
     size_t ap_len = 0, l1c_len = 0, cp_len = 0;
@@ -3277,6 +3303,7 @@ again:;
         c->say_policy = c->say_key = c->say_widths = c->say_most = c->say_fixed = -1;
         c->track = 0u;
         c->on_air = 0u;
+        join_rxq_resize(c, JOIN_RXQ_LIVE);
         pthread_mutex_lock(&c->q_mu);
         c->rxq_live = 1;
         pthread_mutex_unlock(&c->q_mu);
@@ -3417,13 +3444,10 @@ again:;
         static const char *const k_why[] = { "", "pairing", "no longer pairing", "the air unit was lost", "no air unit heard", "another width", "another channel mode" };
         printf("join: the link starts anew: %s, CH %d%s\n", k_why[why], fpvos_ch_number(ch), reload ? "" : ", the radio stays");
         fflush(stdout);
-        for (int empty = 0; !empty; ) {
-            pthread_mutex_lock(&c->q_mu);
-            empty = c->rxq_head == c->rxq_tail;
-            if (empty) c->rxq_live = c->rxq_skip = 0;
-            pthread_mutex_unlock(&c->q_mu);
-            if (!empty) usleep(1000);
-        }
+        join_rxq_resize(c, JOIN_RXQ_SLOTS);
+        pthread_mutex_lock(&c->q_mu);
+        c->rxq_live = c->rxq_skip = 0;
+        pthread_mutex_unlock(&c->q_mu);
         c->channel = ch;
         c->pairing = bind;
         join_run_reset(c, fresh);
@@ -3477,9 +3501,6 @@ again:;
         pthread_mutex_unlock(&c->q_mu);
         pthread_join(rx_thr, NULL);
     }
-    /* First of all the stock radio: nothing that can go wrong below may leave ours running. */
-    fprintf(stderr, "fpvos_view: restoring stock O4 radio...\n");
-    fprintf(stderr, "fpvos_view: stock O4 radio %s\n", fpvos_radio_stock() == 0 ? "is back" : "RESTORE FAILED: reboot the goggles");
     if (c->rx && getenv("FPVOS_JOIN_OSD")) { /* bench: the last OSD screen, for the air unit's temperature */
         const ar8030_osd_screen *o = &fpvos_rx_osd(c->rx)->screen;
         for (int r = 0; r < AR8030_OSD_ROWS; r++) {
@@ -3493,7 +3514,18 @@ again:;
             if (used) printf("join: osd %2d: %.*s\n", r, used, line);
         }
     }
-    if (c->rx) fpvos_rx_destroy(c->rx);
+    /* Free HUD, key grab, and RX buffers before restoring stock O4 radio so teardown never thrashes RAM or traps BACK. */
+    if (c->rx) { fpvos_rx_destroy(c->rx); c->rx = NULL; }
+    free(c->rxq); c->rxq = NULL;
+    free(c->burst); c->burst = NULL;
+    free(fresh); fresh = NULL;
+    if (c->ui) {
+        fpvos_ui_stop(c->ui, c->end == FPVOS_END_NO_AIR_UNIT);
+        c->ui = NULL;
+    }
+    /* Restore stock O4 radio before closing vout so a wedged decoder/2D engine can never leave our radio running. */
+    fprintf(stderr, "fpvos_view: restoring stock O4 radio...\n");
+    fprintf(stderr, "fpvos_view: stock O4 radio %s\n", fpvos_radio_stock() == 0 ? "is back" : "RESTORE FAILED: reboot the goggles");
     if (au_thr_ok) {
         pthread_mutex_lock(&c->au_mu);
         c->au_done = 1;
@@ -3503,10 +3535,6 @@ again:;
     }
     if (c->strips_bad) fpvos_strips_try(-c->strips);
     else if (c->strips_try == 1) fpvos_strips_try(0); /* it ended as it should */
-    if (c->ui) {
-        fpvos_ui_stop(c->ui, c->end == FPVOS_END_NO_AIR_UNIT);
-        c->ui = NULL;
-    }
     if (c->vout) {
         uint32_t dec = 0u, push = 0u, back = 0u, err = 0u;
         fpvos_video_stats(c->vout, &dec, &push, &back, &err);

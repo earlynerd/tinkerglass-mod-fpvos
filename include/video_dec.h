@@ -17,7 +17,7 @@
 #define VIDEO_DEC_MAX     5   /* 0: whole pictures, 1 to 4: strips */
 #define VIDEO_DEC_FRAMES  12  /* at most, of each */
 #define VIDEO_DEC_STRMS   8
-#define VIDEO_DEC_ENV     "FPVOS_DECODER" /* "here": in this program, as before */
+#define VIDEO_DEC_ENV     "FPVOS_DECODER" /* "child": out-of-process decoder; default runs in-process to save RAM */
 
 typedef struct {
     void (*empty)(void *user, int which, int idx); /* the stream buffer is free again */

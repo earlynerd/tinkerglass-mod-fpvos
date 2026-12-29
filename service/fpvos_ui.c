@@ -341,18 +341,61 @@ static ui_screen *ui_screen_new(fpvos_ui *u) {
     if (!s) return NULL;
     s->u = u;
     s->out = calloc(1, bytes);
-    for (int i = 0; i < 2; i++) {
-        s->fixed[i] = calloc(1, bytes);
-        s->pan[i] = calloc(1, (size_t)FPVOS_PAN_STRIDE * FPVOS_HUD_H * 4u);
-    }
-    if (!s->out || !s->fixed[0] || !s->fixed[1] || !s->pan[0] || !s->pan[1]) {
+    s->fixed[0] = calloc(1, bytes);
+    if (!s->out || !s->fixed[0]) {
         free(s->out);
-        for (int i = 0; i < 2; i++) free(s->fixed[i]), free(s->pan[i]);
+        free(s->fixed[0]);
         free(s);
         return NULL;
     }
     pthread_mutex_init(&s->mu, NULL);
     return s;
+}
+
+/* Lazily allocate double-buffered fixed[1] + pan[0..1] (~28.7 MB) only while Dynamic HUD is active. */
+static int ui_screen_set_dynamic(ui_screen *s, int want) {
+    if (!s) return 0;
+    if (want) {
+        if (s->fixed[1] && s->pan[0] && s->pan[1]) return 1;
+        const size_t fbytes = (size_t)FPVOS_HUD_W * FPVOS_HUD_H * 4u;
+        const size_t pbytes = (size_t)FPVOS_PAN_STRIDE * (size_t)FPVOS_PAN_ROWS(FPVOS_HUD_H / 6) * 4u;
+        uint32_t *f1 = calloc(1, fbytes);
+        uint32_t *p0 = calloc(1, pbytes);
+        uint32_t *p1 = calloc(1, pbytes);
+        if (!f1 || !p0 || !p1) {
+            free(f1), free(p0), free(p1);
+            return 0;
+        }
+        pthread_mutex_lock(&s->mu);
+        s->fixed[1] = f1;
+        s->pan[0] = p0;
+        s->pan[1] = p1;
+        fpvos_ink_reset(&s->ink[1]);
+        memset(&s->panels[0], 0, sizeof s->panels[0]);
+        memset(&s->panels[1], 0, sizeof s->panels[1]);
+        pthread_mutex_unlock(&s->mu);
+        return 1;
+    }
+    if (!s->fixed[1] && !s->pan[0] && !s->pan[1]) return 0;
+    pthread_mutex_lock(&s->mu);
+    s->live = 0;
+    s->scale = 0.0f;
+    s->ox = s->oy = 0;
+    if (s->front != 0 && s->fixed[1]) {
+        uint32_t *tmp = s->fixed[0];
+        s->fixed[0] = s->fixed[1];
+        s->fixed[1] = tmp;
+        s->ink[0] = s->ink[1];
+        s->front = 0;
+    }
+    fpvos_ink_reset(&s->ink[1]);
+    memset(&s->panels[0], 0, sizeof s->panels[0]);
+    memset(&s->panels[1], 0, sizeof s->panels[1]);
+    uint32_t *f1 = s->fixed[1], *p0 = s->pan[0], *p1 = s->pan[1];
+    s->fixed[1] = s->pan[0] = s->pan[1] = NULL;
+    pthread_mutex_unlock(&s->mu);
+    free(f1), free(p0), free(p1);
+    return 0;
 }
 
 static void ui_screen_free(ui_screen *s) {
@@ -632,6 +675,7 @@ static void *ui_hud_worker(void *ctx) {
         fpvos_menu_world world = w;
         world.air = &is.air;
         const int theme = (int)is.menu.want[FPVOS_SET_THEME];
+        const int dyn_ready = ui_screen_set_dynamic(sc, is.menu.want[FPVOS_SET_DYNAMIC] > 0);
         if (redraw) {
             memcpy(&was, &hud_is, sizeof was);
             move_us = 0;
@@ -640,11 +684,11 @@ static void *ui_hud_worker(void *ctx) {
             fpvos_hud_place(u->hud, (int)is.menu.want[FPVOS_SET_HUD_UP],
                             (int)is.menu.want[FPVOS_SET_HUD_INSET], (int)is.menu.want[FPVOS_SET_HUD_SCALE]);
             is.data.menu_only = !hud;
-            const int layered = !dji && !shrunk && !is.veil && !is.dim;
-            const int back = sc->front ^ 1;
+            const int layered = dyn_ready && !dji && !shrunk && !is.veil && !is.dim;
+            const int back = dyn_ready ? (sc->front ^ 1) : 0;
             uint32_t *const draw = sc->fixed[back];
             fpvos_ink_clear(draw, &sc->ink[back]);
-            fpvos_hud_layered(u->hud, layered && is.menu.want[FPVOS_SET_DYNAMIC] ? 2 : layered);
+            fpvos_hud_layered(u->hud, layered ? 2 : 0);
             if (!dji) move_us = fpvos_hud_draw(u->hud, draw, &is.data, theme, now);
             if (is.menu.want[FPVOS_SET_OSD] && w.linked)
                 fpvos_hud_osd(hud ? u->hud : NULL, u->hud, is.menu.want[FPVOS_SET_OSD], draw, &osd);
@@ -701,12 +745,12 @@ static void *ui_hud_worker(void *ctx) {
         }
 
         const uint64_t composing = ui_now_us();
-        const float scale = 0.5f * (float)(is.menu.want[FPVOS_SET_DYNAMIC] == 3 ? 6 : is.menu.want[FPVOS_SET_DYNAMIC]);
+        const float scale = dyn_ready ? 0.5f * (float)(is.menu.want[FPVOS_SET_DYNAMIC] == 3 ? 6 : is.menu.want[FPVOS_SET_DYNAMIC]) : 0.0f;
         __atomic_store_n(&u->motion_on, scale > 0.0f, __ATOMIC_RELAXED);
         __atomic_store_n(&u->motion_cam, is.air.features & AR8030_FEAT_CAM_IMU ? (is.air.angle ? 2 : 1) : 0, __ATOMIC_RELAXED);
 
         pthread_mutex_lock(&sc->mu);
-        if (redraw) sc->front ^= 1;
+        if (redraw) sc->front = dyn_ready ? (sc->front ^ 1) : 0;
         const int still = is.menu.stage != FPVOS_MENU_CLOSED || dji || scale <= 0.0f || shrunk || is.dim ||
                           !(sc->panels[sc->front].on[0] || sc->panels[sc->front].on[1]);
         sc->scale = scale;

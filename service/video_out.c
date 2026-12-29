@@ -981,7 +981,6 @@ static int join_strips(fpvos_video_out *v) {
     }
     U64(to, FRM_PTS) = set.pts;
     atomic_store(&v->unjoined, 0u);
-    atomic_store(&v->joins, 0u);
     atomic_fetch_add(&v->joins, 1u);
     atomic_fetch_add(&v->decoded, 1u);
     pthread_mutex_lock(&v->mu);
