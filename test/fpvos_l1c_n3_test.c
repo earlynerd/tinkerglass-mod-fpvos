@@ -12,7 +12,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#ifdef N3_TX_LIVE
+#if defined(N3_TX_LIVE) || !defined(S2_BOARD_N3)
 #include <sys/mman.h>
 #endif
 
@@ -34,13 +34,16 @@ static uint32_t *mock32(uint32_t addr);
 #define BANK2_REG 0x5200c818u
 #define SEQ_RAM   0x5200d000u
 
-static struct { uint32_t addr, val; } regs[1024];
+static struct { uint32_t addr, val; } regs[2048];
 static unsigned n_regs;
 /* One SPI write, with the amplifier pins as they were when it was sent. */
 static struct wr { uint8_t port, bank, reg, val, amps; } wrs[6000];
 static unsigned n_wrs;
 static uint8_t bank_of[2];
-static int tx_window_touched, tx_dac_touched, tx_other_lane, spi_fail;
+static int tx_window_touched, tx_dac_touched, tx_other_lane, spi_fail, lb_auto_done;
+#if defined(N3_TX_LIVE) || !defined(S2_BOARD_N3)
+static int g_tables_mapped;
+#endif
 
 static uint32_t *slot(uint32_t addr)
 {
@@ -63,6 +66,8 @@ static uint32_t *mock32(uint32_t addr)
         for (unsigned l = 0; l < 4u; l++) on |= *slot(0x520410a0u + 0x1000u * l) != 0u;
         door2_early += (unsigned)on;
     }
+    if (lb_auto_done && (addr == 0x520410bcu || addr == 0x520420bcu ||
+                         addr == 0x520430bcu || addr == 0x520440bcu)) *slot(addr) = 1u;
     if (temps_alive && addr >= 0x200001c4u && addr <= 0x200001ccu) (*slot(addr))++; /* FPVOS_L1C_TEMP_LOCAL + 4..0xc */
     /* TXDFE (0x52080000..0x5209ffff) and TXBRP_TOP (0x520b0000..0x520b0fff): receiver setup must not touch these. */
     if ((addr >= 0x52080000u && addr <= 0x5209ffffu) ||
@@ -122,7 +127,7 @@ static uint32_t *mock32(uint32_t addr)
 #include "../dsp/m7/l1c/rxdfe.c"
 #undef rxdfe_set_dcoc_bypass
 #undef rxdfe_measure_dc
-#ifdef N3_TX_LIVE
+#if defined(N3_TX_LIVE) || !defined(S2_BOARD_N3)
 #include "../dsp/m7/l1c/txdfe.c"
 static volatile struct fpvos_l1c_hop g_no_hop; /* no change of channel is ordered */
 #endif
@@ -220,16 +225,19 @@ static void test_cold_boot(void)
     CHECK(*slot(0x48058204u) == 8u && *slot(0x48058200u) == 1u);
 #ifdef S2_BOARD_N3
 #ifdef N3_TX_LIVE
-    CHECK(tx_dac_touched && *slot(0x480580a0u) == 1u);
-    for (uint32_t off = 0x00u; off <= 0x14u; off += 4u) CHECK(*slot(0x48059400u + off) == 0u); /* off at idle */
-    CHECK(*slot(0x48059480u) == 0u && *slot(0x48059484u) == 0u);
+    CHECK(tx_dac_touched && *slot(0x480580a0u) == 1u && *slot(0x480580a4u) == 1u);
+    for (uint32_t k = 0u; k < 2u; k++) {
+        uint32_t afe = 0x48059400u + k * 0x100u;
+        for (uint32_t off = 0x00u; off <= 0x14u; off += 4u) CHECK(*slot(afe + off) == 0u); /* off at idle */
+        CHECK(*slot(afe + 0x80u) == 0u && *slot(afe + 0x84u) == 0u);
+    }
 #else
     CHECK(!tx_dac_touched);
 #endif
     CHECK(!tx_other_lane);
     for (uint32_t i = 0; i < 31u; i++) CHECK(*slot(0x400050d0u + 4u * i) == 0x00010060u);
 #else
-    CHECK(tx_dac_touched);
+    CHECK(tx_dac_touched && *slot(0x480580a8u) == 1u && *slot(0x480580acu) == 1u);
     CHECK(*slot(0x400050d0u) == 0x00010060u && *slot(0x400050d4u) == 0x00010060u);
 #endif
 
@@ -477,12 +485,20 @@ static void test_goggles3_pins(void)
 static void test_n3_tx(void)
 {
     reset();
-    /* The N3 starts its transmit lane as it has been run: these latches set, the two tables not written. */
-    *slot(TXDFE2_MMIO + 0x0500u) = 0xa5u;
-    *slot(TXDFE2_MMIO + 0x2900u) = 0xa5u;
+    /* Unified TXDFE init: clocks enabled, IRQs masked, DPD/TX-FIR tables zeroed on both lanes. */
+    for (uint32_t ch = 0u; ch < 2u; ch++) {
+        uint32_t mmio = TXDFE_MMIO_OF(TXDFE_LANE + ch);
+        *slot(mmio + 0x0500u) = 0xa5u;
+        *slot(mmio + 0x2900u) = 0xa5u;
+    }
     (void)txdfe2_init();
+    CHECK(*slot(0x50013164u) == 0x000f0000u && *slot(0x50013030u) == 0x000f8000u);
+    CHECK(*slot(0x50013054u) == 0x008f8000u && *slot(0x50013058u) == 0x008f8000u);
     for (uint32_t off = 0x10u; off <= 0x38u; off += 0x14u) CHECK(*slot(TXDFETOP_MMIO + off) == 0x0fffffffu);
-    CHECK(*slot(TXDFE2_MMIO + 0x0500u) == 0xa5u && *slot(TXDFE2_MMIO + 0x2900u) == 0xa5u);
+    for (uint32_t ch = 0u; ch < 2u; ch++) {
+        uint32_t mmio = TXDFE_MMIO_OF(TXDFE_LANE + ch);
+        CHECK(*slot(mmio + 0x0500u) == 0u && *slot(mmio + 0x2900u) == 0u);
+    }
     CHECK(!tx_other_lane);
     CHECK(*slot(0x500130d8u) == 7u && *slot(0x500130dcu) == 7u);
     CHECK(*slot(0x52081050u) == 1u && *slot(0x52083f00u + 63u * 4u) == fpvos_l1c_tx_ramp_tap(63u));
@@ -560,13 +576,12 @@ static void wr32(uint8_t *p, uint32_t v)
  * then 0x15 down to 0x00 from +12 to +6, and shifted down digitally below that. */
 static void tables(void)
 {
-    static int mapped;
-    if (!mapped) {
+    if (!g_tables_mapped) {
         void *p = mmap((void *)(uintptr_t)FPVOS_TX_PWR_TABLE_ADDR, 0xb000u, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
         CHECK(p == (void *)(uintptr_t)FPVOS_TX_PWR_TABLE_ADDR);
         if (p != (void *)(uintptr_t)FPVOS_TX_PWR_TABLE_ADDR) return;
-        mapped = 1;
+        g_tables_mapped = 1;
     }
     uint8_t *pwr = (uint8_t *)(uintptr_t)FPVOS_TX_PWR_TABLE_ADDR;
     uint8_t *rf  = (uint8_t *)(uintptr_t)FPVOS_TX_RF_NVRAM_ADDR;
@@ -1118,6 +1133,112 @@ static void test_lanes_stop_before_door2(void)
     }
 }
 
+#if defined(N3_TX_LIVE) || !defined(S2_BOARD_N3)
+static void wr32_u(uint8_t *p, uint32_t v)
+{
+    for (uint32_t i = 0; i < 4u; i++) p[i] = (uint8_t)(v >> (8u * i));
+}
+
+static void tables_u(void)
+{
+    if (!g_tables_mapped) {
+        void *p = mmap((void *)(uintptr_t)FPVOS_TX_PWR_TABLE_ADDR, 0xb000u, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        CHECK(p == (void *)(uintptr_t)FPVOS_TX_PWR_TABLE_ADDR);
+        if (p != (void *)(uintptr_t)FPVOS_TX_PWR_TABLE_ADDR) return;
+        g_tables_mapped = 1;
+    }
+    uint8_t *pwr = (uint8_t *)(uintptr_t)FPVOS_TX_PWR_TABLE_ADDR;
+    uint8_t *rf  = (uint8_t *)(uintptr_t)FPVOS_TX_RF_NVRAM_ADDR;
+    uint8_t *amt = (uint8_t *)(uintptr_t)FPVOS_TX_AMT_TABLE_ADDR;
+    memset(pwr, 53, 8192u);
+    for (uint32_t i = 0; i < 79u; i++) {
+        const uint32_t code  = i <= 45u ? 0xc0u - i * (0xc0u - 0x41u) / 45u : i <= 58u ? (58u - i) * 0x15u / 12u : 0x10u;
+        const uint32_t shift = i <= 58u ? 0u : i < 70u ? 1u : 2u;
+        wr32_u(rf + FPVOS_TX_RFNV_GAIN_TBL + 4u * 0x13cu + 4u * i, (shift << 28) | code);
+    }
+    for (uint32_t i = 0; i < 23u; i++) rf[FPVOS_TX_RFNV_TEMP_CURVE + 4u * 46u + 2u * i] = (uint8_t)(int8_t)(-50 + 5 * (int)i);
+    amt[FPVOS_TX_AMT_FLAGS_OFF] = 0x80u;
+}
+
+static void temps_u(int pa0, int pa1, int die_d10)
+{
+    *slot(FPVOS_L1C_TEMP_LOCAL + 0x00u) = FPVOS_L1C_TEMP_MAGIC;
+    *slot(FPVOS_L1C_TEMP_LOCAL + 0x10u) = (uint32_t)pa0;
+    *slot(FPVOS_L1C_TEMP_LOCAL + 0x14u) = (uint32_t)pa1;
+    *slot(FPVOS_L1C_TEMP_LOCAL + 0x18u) = (uint32_t)die_d10;
+}
+
+/* Unified TX RF cal (resonator + TX LPF), tx_cal_set, and PA-OFF loopback on both TX lanes (G3 & N3). */
+static void test_unified_tx_cal_and_loopback(void)
+{
+    static struct fpvos_l1c_mbox mb;
+    static struct fpvos_l1c_tx_tlm tlm;
+    memset(&mb, 0, sizeof mb);
+    memset(&tlm, 0, sizeof tlm);
+    mb.center_khz = 5839500u;
+
+    /* 1. tx_pwr_set applies TX resonator + RC-calibrated TX LPF on physical SPI port 1 on BOTH boards. */
+    reset();
+    g_tx_pwr_solved = 0u;
+    g_tx_active = g_tx_inited = 0u;
+    g_tx_hot = 0u;
+    memset(&g_tx_therm_watch, 0, sizeof g_tx_therm_watch);
+    temps_alive = 1;
+    temps_u(45, 44, 500);
+    tx_read_temps(0);
+    tables_u();
+    CHECK(tx_pwr_init(FPVOS_TX_REGION_CE, 62, &tlm) == FPVOS_L1C_OK);
+    for (uint32_t ch = 0u; ch < 2u; ch++) {
+        n_wrs = 0u;
+        g_tx_pwr_solved = 0u;
+        uint32_t packed = ch | (2u << 4) | (20u << 16);
+        CHECK(tx_pwr_set(5800000u, packed, 0u, &tlm) == FPVOS_L1C_OK);
+        CHECK(g_tx_sol_ch[ch].tx_lane == TXDFE_LANE + ch);
+        uint8_t tx_bank = ch ? 0x08u : 0x03u;
+        CHECK(last(1u, tx_bank, 0x45u) >= 0 && last(1u, tx_bank, 0x41u) >= 0);
+        CHECK(last(1u, 9u, 0x45u) >= 0 && last(1u, 2u, 0x40u) >= 0);
+        CHECK(last(1u, 0u, 0x10u) == 0 && last(1u, 0u, 0x38u) == 0);
+    }
+
+    /* 2. tx_cal_set accepts TXDFE_LANE..TXDFE_LANE+1, rejects out-of-range lane, and patches desc. */
+    CHECK(tx_cal_set(TXDFE_LANE | ((FPVOS_TX_CAL_IQMC_EN | FPVOS_TX_CAL_DC_EN) << 8),
+                     (0x0810u << 16) | ((uint16_t)-12), (25u) | ((uint32_t)(uint16_t)-30 << 16), &tlm) == FPVOS_L1C_OK);
+    CHECK(tx_cal_set((TXDFE_LANE + 1u) | (FPVOS_TX_CAL_DC_EN << 8), 0x0800u << 16, 0x00010002u, &tlm) == FPVOS_L1C_OK);
+    CHECK(tx_cal_set((TXDFE_LANE ^ 2u) | (FPVOS_TX_CAL_DC_EN << 8), 0x0800u << 16, 0u, &tlm) == FPVOS_L1C_BAD_ARG);
+    uint32_t td[TXDFE_DESC_WORDS];
+    memset(td, 0, sizeof td);
+    td[16] = 0x0080u | (1u << 9) | (1u << 11) | (1u << 12);
+    fpvos_tx_desc_apply_cal(td, 0x40u, &g_tx_cal[0]);
+    CHECK((td[16] & 0x1ffu) == 0x40u && (td[16] & (1u << 9)) == 0u && (td[16] & (1u << 12)) == 0u);
+    CHECK((td[19] & 0x0fffu) == ((uint32_t)(-12) & 0x0fffu));
+    CHECK(td[26] == ((4u << 28) | 0x0810u));
+    CHECK(td[27] == (((uint32_t)25u & 0x0fffu) | (((uint32_t)(-30) & 0x0fffu) << 16)));
+
+    /* 3. tx_run_loopback runs on both TX lanes with PA strictly OFF and paired RXDFE mask. */
+    reset();
+    g_tx_active = g_tx_inited = 0u;
+    lb_auto_done = 1;
+    CHECK(tx_run_loopback((TXDFE_LANE ^ 2u), 0x000007d0u, 0u, &mb, &tlm) == FPVOS_L1C_BAD_ARG);
+    for (uint32_t ch = 0u; ch < 2u; ch++) {
+        uint32_t ln = TXDFE_LANE + ch;
+        uint32_t a0 = ln | (0x46u << 8) | (1u << 18); /* dcoc_byp=1 */
+        uint32_t a1 = 2000u | (0x2fau << 16);
+        *slot(BANK1_REG) = 0x57u; /* must be cleared to 0x00 before/during/after */
+        CHECK(tx_run_loopback(a0, a1, 0u, &mb, &tlm) == FPVOS_L1C_OK);
+        CHECK(*slot(BANK1_REG) == 0u && ((tlm.tx_lpf_cap >> 16) & 0xffu) == 0u);
+        CHECK(g_rx_active_mask == (0x03u << TXDFE_LANE));
+        CHECK(*slot(TXDFE_MMIO_OF(ln) + 0x64u) == 2u);
+        CHECK(tx_run_loopback(ln | (1u << 17), 0u, 0u, &mb, &tlm) == FPVOS_L1C_OK); /* do_stop */
+        CHECK(*slot(BANK1_REG) == 0u && last(1u, 0u, 0x10u) == 0 && last(1u, 0u, 0x38u) == 0);
+    }
+#ifdef S2_BOARD_N3
+    CHECK(!tx_other_lane);
+#endif
+    lb_auto_done = 0;
+}
+#endif
+
 int main(void)
 {
     test_rx_tx_window_mock();
@@ -1135,10 +1256,12 @@ int main(void)
     test_n3_heat();
     test_n3_solver();
     test_n3_antennas();
+    test_unified_tx_cal_and_loopback();
     test_tx_gain_limit();
 #endif
 #else
     test_goggles3_pins();
+    test_unified_tx_cal_and_loopback();
 #endif
     if (fails) {
         fprintf(stderr, "%s: %d checks failed\n", BOARD, fails);

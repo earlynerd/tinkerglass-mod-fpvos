@@ -38,6 +38,11 @@
 #else
 #define FPVOS_TX_AMT_TABLE_ADDR   0x73005000u
 #endif
+#ifdef TG_S2DSP_TXDFE_5G_LANE
+#define FPVOS_TX_LANE_BASE        ((uint8_t)TG_S2DSP_TXDFE_5G_LANE)
+#else
+#define FPVOS_TX_LANE_BASE        2u
+#endif
 
 #define FPVOS_TX_PWR_HDR_OFF      0x0160u /* SDRH + table header bytes in pwr.bin before block 0 */
 #define FPVOS_TX_PWR_BLOCK_BYTES  8192u   /* 1 active regulatory region block */
@@ -358,7 +363,7 @@ static inline void fpvos_tx_pwr_solve(const struct fpvos_tx_pwr_query *q,
         return;
     }
     uint8_t ch = (uint8_t)(q->ant_idx & 1u);
-    out->tx_lane   = (uint8_t)(2u + ch);
+    out->tx_lane   = (uint8_t)(FPVOS_TX_LANE_BASE + ch);
     out->fem_tx_b1 = (ch == 0u) ? 0x14u : 0xa0u;
     /* Independent per-chain SPDT on G3 RF_GPIO_BANK2 (0x5200c818):
      *   bit 0 (0x01): Ch0/FEM#0 (0=ANT0 fold-up, 1=ANT2 nose)

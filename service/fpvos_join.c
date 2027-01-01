@@ -2779,7 +2779,7 @@ static int join_tx_setup(join_ctx *c, const join_radio *r) {
                 tx_tlm.valid_mask, tx_tlm.temp_flags);
         return 0;
     }
-    if (r->do_tx_cal && !TG_S2DSP_BOARD_N3) { /* the loopback calibration is the Goggles 3's */
+    if (r->do_tx_cal) {
         for (uint8_t ci = 0u; ci < 2u; ci++) {
             if (!(cal_cm & (1u << ci))) continue;
             uint8_t ln = (uint8_t)(TG_S2DSP_TXDFE_5G_LANE + ci);

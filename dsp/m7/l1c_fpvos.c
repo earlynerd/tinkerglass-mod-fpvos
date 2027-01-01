@@ -462,8 +462,6 @@ static uint32_t dispatch_cmd(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2)
         return tx_pwr_set(fkhz, a1, a2, &g_tx_tlm);
     }
 
-#endif
-#if !defined(S2_BOARD_N3) /* loopback calibration: the Goggles 3 only */
     case FPVOS_L1C_CMD_TX_CAL_SET:
         return tx_cal_set(a0, a1, a2, &g_tx_tlm);
 
@@ -539,8 +537,8 @@ void HardFault_Handler(void)
 #endif
 #if RF_TX_BUILT
     afe_tx2_power(0u);
-#if defined(S2_BOARD_N3)
     if (g_rx_timer_started) seq0_halt();
+#if defined(S2_BOARD_N3)
     if (g_fem_rx_b1) S2_REG32(RF_GPIO_BANK1) = g_fem_rx_b1;
 #endif
 #endif
@@ -548,7 +546,7 @@ void HardFault_Handler(void)
     g_mbox.fault_hfsr = S2_REG32(CM7_SCB_HFSR);
     g_mbox.state      = FPVOS_L1C_STATE_FAULT;
     cm7_dsb();
-#if RF_TX_BUILT && defined(S2_BOARD_N3)
+#if RF_TX_BUILT
     rfic_emergency_tx_off(); /* the halted program can no longer turn the chip's TX off itself */
 #endif
     for (;;) cm7_wfi();
@@ -617,12 +615,8 @@ int main(void)
 
             /* Watch AP bridge's rx_rate2 (0x733f8190): FIQ1 -> 11.2 MS/s once our DSP runs! */
             uint32_t want_fast = (shm[36] == FIQ_MAGIC_WORD) ? 1u : 0u;
-#if defined(S2_BOARD_N3)
             /* The change replaces the sequencer's program: not under a burst, whose end turns TX off. */
             const int rate_hold = g_tx_active != 0u;
-#else
-            const int rate_hold = 0;
-#endif
             if (rate_hold) {
                 /* next pass */
             } else if (want_fast && g_mbox.rate_mode == FPVOS_L1C_RATE_15M36) {

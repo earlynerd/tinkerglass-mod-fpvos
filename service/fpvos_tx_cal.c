@@ -128,7 +128,7 @@ static int lb_burst_measure(uint8_t lane, uint8_t tx_gain, int fast_ret,
 
     /* Single-tone coherent DFT at +f and -f on RFIC1 ch0 (slot 0 of 2-ant 16-bit 0x0c). */
     const int16_t *iq = (const int16_t *)(const void *)rx_buf;
-    const uint32_t slot = (lane == 3u) ? 2u : 0u;
+    const uint32_t slot = (lane == (uint8_t)TG_S2DSP_TXDFE_5G_LANE + 1u) ? 2u : 0u;
     const double w_step = 2.0 * TXCAL_PI * ((double)cw_khz * 1000.0) / TXCAL_FS_HZ;
     const double cd = cos(w_step), sd = sin(w_step);
     double c = 1.0, s = 0.0;
@@ -186,7 +186,7 @@ static int lb_burst_measure(uint8_t lane, uint8_t tx_gain, int fast_ret,
 
 int fpvos_tx_cal_run(uint8_t lane, int32_t rx_gain_db, int verbose, fpvos_tx_cal_result *out) {
     const uint8_t min_lane = (uint8_t)TG_S2DSP_TXDFE_5G_LANE;
-    const uint8_t lane_cnt = TG_S2DSP_BOARD_N3 ? 1u : 2u;
+    const uint8_t lane_cnt = 2u;
     if ((uint8_t)(lane - min_lane) >= lane_cnt) return -1;
     uint8_t *rx_buf = malloc(TXCAL_MEAS_FRAMES * 8u);
     if (!rx_buf) return -1;
@@ -745,7 +745,7 @@ int cmd_tx_safe(int argc, char **argv) {
     double cap_dbm = 12.5, req_dbm = 10.0;
     uint32_t freq_khz = 5839000u;
     const uint8_t tx_lane_base = (uint8_t)TG_S2DSP_TXDFE_5G_LANE;
-    const uint8_t tx_lane_cnt  = TG_S2DSP_BOARD_N3 ? 1u : 2u;
+    const uint8_t tx_lane_cnt  = 2u;
     uint8_t ant = TG_S2DSP_BOARD_N3 ? 0u : 2u, mode = 2u, mimo = 0u;
     int cal_lane_opt = -1;
     int32_t rx_gain = 0, probe_gain = 15;
@@ -854,7 +854,7 @@ int cmd_tx_safe(int argc, char **argv) {
         /* Forbidden-channel 0x9c lockout */
         const uint32_t forb[2] = { 5725000u, 5845000u };
         for (int k = 0; k < 2; k++) {
-            (void)s2_bridge_tx_pwr_set(forb[k], 2u, 2u, 0u, 0u, 20, 0u, 1, &tlm, 2000);
+            (void)s2_bridge_tx_pwr_set(forb[k], ant, 2u, 0u, 0u, 20, 0u, 1, &tlm, 2000);
             int ok = (tlm.reject_mask & FPVOS_TX_REJ_FORBIDDEN_CH) != 0u;
             printf("[audit 2/5] %s forbidden f=%u -> rej=0x%x\n", ok ? "PASS" : "FAIL", forb[k], tlm.reject_mask);
             if (!ok) errs++;
@@ -863,16 +863,17 @@ int cmd_tx_safe(int argc, char **argv) {
         /* RX-only ANT4 & out-of-band 5400 MHz lockout */
         (void)s2_bridge_tx_pwr_set(5800000u, 4u, 2u, 0u, 0u, 20, 0u, 1, &tlm, 2000);
         int ok3a = (tlm.reject_mask & FPVOS_TX_REJ_BAD_ANT) != 0u;
-        (void)s2_bridge_tx_pwr_set(5400000u, 2u, 2u, 0u, 0u, 20, 0u, 1, &tlm, 2000);
+        (void)s2_bridge_tx_pwr_set(5400000u, ant, 2u, 0u, 0u, 20, 0u, 1, &tlm, 2000);
         int ok3b = (tlm.reject_mask & FPVOS_TX_REJ_BAD_FREQ) != 0u;
         printf("[audit 3/5] %s topology/band gates (ANT4=%d OOB=%d)\n",
                (ok3a && ok3b) ? "PASS" : "FAIL", ok3a, ok3b);
         if (!ok3a || !ok3b) errs++;
 
-        /* 4-antenna x 3-channel solver matrix */
+        /* Per-antenna x 3-channel solver matrix (N3: ANT0..1, G3: ANT0..3) */
         const uint32_t freqs[3] = { 5745000u, 5800000u, 5839000u };
+        const uint8_t max_ant = TG_S2DSP_BOARD_N3 ? 2u : 4u;
         for (int fi = 0; fi < 3; fi++) {
-            for (uint8_t a = 0u; a < 4u; a++) {
+            for (uint8_t a = 0u; a < max_ant; a++) {
                 (void)s2_bridge_tx_pwr_set(freqs[fi], a, 2u, 0u, 0u, 20, 0u, 1, &tlm, 2000);
                 print_tlm_solve("[audit 4/5]", freqs[fi], a, 10.0, &tlm);
                 if (tlm.reject_mask != 0u) errs++;

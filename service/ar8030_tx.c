@@ -592,17 +592,6 @@ int ar8030_s2_build_txdfe_desc(uint32_t shareram_addr, uint32_t n_samples,
     desc_out[16] = 0x0080u | (0x0fu << 16) |
                    (1u << 9) | (1u << 11) | (1u << 12) | (1u << 13) | (1u << 14) |
                    (1u << 27) | (1u << 28) | (1u << 29) | (1u << 31);
-#if TG_S2DSP_BOARD_N3
-    /* The N3 keeps the words it has been run with. Those stages are bypassed above; the Goggles 3's words below have
-     * not been tried on an N3 (docs/n3.md). */
-    desc_out[17] = 0x0008u | (1u << 31);
-    desc_out[19] = (1u << 28);
-    desc_out[21] = 0x01ffu | (10u << 10) | (0x000fu << 15);
-    desc_out[22] = (0x01ffu << 10) | (1u << 31);
-    desc_out[24] = (0x03ffu << 10) | (10u << 22);
-    desc_out[25] = (0x01ffu << 20);
-    desc_out[26] = 0x0800u | (3u << 28);
-#else
     /* Stock DPD/CFR-bypass defaults + neutral 1-tap IQMC/DC fields (patched in L1C txdfe2_submit_ring). */
     desc_out[17] = 0x98000000u;
     desc_out[19] = 0x1fba0000u;
@@ -612,7 +601,6 @@ int ar8030_s2_build_txdfe_desc(uint32_t shareram_addr, uint32_t n_samples,
     desc_out[24] = 0x028ffc00u;
     desc_out[25] = 0x0007fc00u; /* I-path center tap 0x1ff @ bits[19:10] */
     desc_out[26] = 0x0800u | (3u << 28); /* neutral Q-path amplitude 0x800, mode=3 (bypass) */
-#endif
     desc_out[28] = (1u << 24) | (1u << 25) | (1u << 29) | 0x00800800u; /* report_en=0 (FUN_000181a4) */
     desc_out[29] = 0x0030u;
     desc_out[30] = 0x000cu;
